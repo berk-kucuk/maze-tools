@@ -210,7 +210,7 @@ if has objcopy; then
         break
     done
 fi
-if pacman -Qq nvidia nvidia-dkms nvidia-open nvidia-open-dkms nvidia-lts 2>/dev/null | grep -q .; then
+if pacman -Qq nvidia nvidia-dkms nvidia-open nvidia-open-lts nvidia-open-dkms nvidia-lts 2>/dev/null | grep -q .; then
     if grep -q 'nvidia' <<<"${CMDLINE}"; then
         pass "NVIDIA installed and nvidia params on cmdline"
     elif grep -q 'nvidia' <<<"${_UKI_CMD}"; then
@@ -641,7 +641,7 @@ for p in linux-chan-ai sentinai; do
     pkg_installed "$p" && info "$p is installed — optional (can send data to Google Gemini); installs made with maze-installer < 2.0.0-22 got it by default. Remove if unwanted: sudo pacman -Rns $p"
 done
 # curated AUR set from deploy-to-target.sh
-for p in paru onlyoffice-bin upscayl-bin session-desktop-bin joplin-bin; do
+for p in paru onlyoffice-bin joplin-bin; do
     pkg_installed "$p" && pass "AUR app $(pacman -Q "$p")" || warn "curated AUR app $p not installed (install-time AUR build failed? run maze-aur-setup)"
 done
 pkg_installed paru-bin && warn "paru-bin installed alongside/instead of source-built paru (breaks after libalpm soname bumps)"
@@ -720,7 +720,7 @@ done
 PC=/etc/pacman.conf
 grep -q '^\[mazelinux\]' "$PC" && pass "[mazelinux] repo configured" || fail "[mazelinux] repo missing from pacman.conf — no Maze updates"
 awk '/^\[mazelinux\]/{f=1;next} /^\[/{f=0} f' "$PC" | grep -q 'SigLevel = Required' && pass "[mazelinux] SigLevel Required" || warn "[mazelinux] does not require signatures"
-awk '/^\[mazelinux\]/{f=1;next} /^\[/{f=0} f' "$PC" | grep -q 'mazerepo.berkkucukk.com.tr' && pass "[mazelinux] server URL" || warn "[mazelinux] server URL unexpected"
+awk '/^\[mazelinux\]/{f=1;next} /^\[/{f=0} f' "$PC" | grep -qE 'repo\.mazelinux\.com\.tr|mazerepo\.berkkucukk\.com\.tr' && pass "[mazelinux] server URL" || warn "[mazelinux] server URL unexpected"
 grep -q '^\[maze-aur\]' "$PC" && fail "[maze-aur] build-time localrepo still in pacman.conf (file:// on the build host)" || pass "[maze-aur] stripped"
 grep -q '^\[blackarch\]' "$PC" && info "[blackarch] repo enabled" || pass "no stray [blackarch]"
 grep -q '^\[multilib\]' "$PC" && pass "[multilib] enabled (steam)" || warn "[multilib] not enabled"

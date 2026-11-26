@@ -8,6 +8,8 @@
 # — it failed there every time). Run this once, while online, whenever you want
 # it. It uses paru to build/install the package and its dependencies, enables the
 # host services and loads the kernel modules — everything needed to run VMs.
+# It also installs the kernel headers and builds vmmon/vmnet with DKMS, so
+# re-running it repairs a "Could not open /dev/vmmon" install.
 #
 set -uo pipefail
 
@@ -18,6 +20,26 @@ fi
 
 if ! command -v paru >/dev/null 2>&1; then
     echo "paru (AUR helper) not found. Install it first, then re-run this." >&2
+    exit 1
+fi
+
+# Kernel headers for EVERY installed kernel, BEFORE vmware-workstation. The
+# vmmon/vmnet modules are DKMS-built from /usr/src/vmware-workstation-*; with
+# no <kernel>-headers the DKMS pacman hook silently builds nothing and VMware
+# then dies with "Could not open /dev/vmmon". Seen on a real install
+# (linux 7.3.6 + linux-lts, no headers), 26 Nov 2026. Each kernel's pkgbase
+# file names its package (linux, linux-lts, linux-zen, ...).
+headers=()
+for pb in /usr/lib/modules/*/pkgbase; do
+    [[ -r ${pb} ]] || continue
+    headers+=("$(<"${pb}")-headers")
+done
+if (( ${#headers[@]} == 0 )); then
+    headers=(linux-headers)
+fi
+echo ">> Installing kernel headers + dkms (needed to build vmmon/vmnet): ${headers[*]}"
+if ! sudo pacman -S --needed --noconfirm dkms "${headers[@]}"; then
+    echo "!! Could not install kernel headers. Update the system ('sudo pacman -Syu'), reboot, and re-run 'maze-install-vmware'." >&2
     exit 1
 fi
 
@@ -38,14 +60,43 @@ if ! paru -S --needed vmware-workstation open-vm-tools; then
     exit 1
 fi
 
+# Build the modules for every kernel that has headers now. This also repairs
+# an earlier install that ran before the headers existed (the DKMS hook only
+# fires on package install, so nothing would ever rebuild it otherwise).
+echo ">> Building VMware kernel modules with DKMS..."
+for kdir in /usr/lib/modules/*/; do
+    kver=$(basename "${kdir}")
+    [[ -d ${kdir}build ]] || continue
+    sudo dkms autoinstall -k "${kver}" || \
+        echo "!! DKMS build failed for kernel ${kver} (see the output above)." >&2
+done
+
+if ! modinfo -k "$(uname -r)" vmmon >/dev/null 2>&1; then
+    echo "!! vmmon was not built for the running kernel $(uname -r)." >&2
+    echo "   If you just updated the kernel, reboot and re-run 'maze-install-vmware'." >&2
+    echo "   Otherwise this VMware release may not support this kernel yet; boot linux-lts" >&2
+    echo "   from the boot menu and try again. Build log: /var/lib/dkms/vmware-workstation/*/build/make.log" >&2
+    exit 1
+fi
+
+# Load the modules on every boot, not only when a service happens to pull them in.
+printf '%s\n' vmw_vmci vmmon vmnet | sudo tee /etc/modules-load.d/maze-vmware.conf >/dev/null
+
+echo ">> Loading VMware kernel modules..."
+if ! err=$(sudo modprobe -a vmw_vmci vmmon vmnet 2>&1); then
+    echo "!! Could not load the VMware modules: ${err}" >&2
+    if [[ ${err} == *"Key was rejected"* ]]; then
+        echo "   Secure Boot is rejecting the unsigned modules. Sign them with your MOK key" >&2
+        echo "   or disable Secure Boot in the firmware, then re-run 'maze-install-vmware'." >&2
+    fi
+    exit 1
+fi
+
 echo ">> Enabling VMware host services (networking + USB passthrough)..."
 sudo systemctl enable --now vmware-networks.service vmware-usbarbitrator.service 2>/dev/null || true
 # Guest integration services — harmless on bare metal, useful inside a VM.
 sudo systemctl enable --now vmtoolsd.service vmware-vmblock-fuse.service 2>/dev/null || true
 
-echo ">> Loading VMware kernel modules..."
-sudo modprobe -a vmw_vmci vmmon vmnet 2>/dev/null || \
-    echo "   (modules will load on next boot if they were just built)"
-
 echo ""
 echo ">> Done. Launch VMware Workstation from the application menu or run 'vmware'."
+echo "   Already installed? Re-running this script is safe — it only fills in what is missing."
