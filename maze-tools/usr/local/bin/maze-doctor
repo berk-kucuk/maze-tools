@@ -298,8 +298,14 @@ fi
 
 if have plymouth-set-default-theme; then
     th="$(plymouth-set-default-theme 2>/dev/null)"
-    [ "$th" = "maze" ] && ok "Plymouth theme: maze" \
-        || warn "Plymouth theme is '$th', expected 'maze'" "Run: sudo plymouth-set-default-theme -R maze"
+    # maze-branding ships 'maze' plus maze-* variants (maze-radar, maze-trace...);
+    # any of them is a Maze splash, picked in System Settings or with -R.
+    case "$th" in
+        maze|maze-*)
+            if [ -d "/usr/share/plymouth/themes/$th" ]; then ok "Plymouth theme: $th"
+            else warn "Plymouth theme '$th' is selected but not installed" "Run: sudo plymouth-set-default-theme -R maze"; fi ;;
+        *) warn "Plymouth theme is '$th', not a Maze theme" "Run: sudo plymouth-set-default-theme -R maze" ;;
+    esac
 fi
 
 [ -d /usr/share/plasma/look-and-feel/com.mazelinux.oled ] \
@@ -722,12 +728,26 @@ if have btrfs && [ "$IS_ROOT" = 1 ]; then
     fi
 fi
 
-for m in $(findmnt -rno TARGET,OPTIONS 2>/dev/null | awk '$2 ~ /(^|,)ro(,|$)/ {print $1}'); do
+# Only real on-disk filesystems: FUSE (restic/borg archive views, sshfs...),
+# squashfs, iso9660 and erofs are read-only by design, not by an error.
+# findmnt -r escapes spaces as \x20, so read line by line.
+while read -r m fst opts; do
+    case "$opts" in ro|ro,*) ;; *) continue ;; esac
+    case "$fst" in fuse|fuse.*|fuseblk|squashfs|iso9660|udf|erofs|overlay|tmpfs|ramfs|nsfs|autofs) continue ;; esac
     case "$m" in
         /run/*|/sys*|/proc*|/snap/*) continue ;;
     esac
-    fail "$m is mounted READ-ONLY" "A filesystem error usually forced this. Check: journalctl -k | grep -i 'remount'"
-done
+    fail "$(printf '%b' "$m") is mounted READ-ONLY" "A filesystem error usually forced this. Check: journalctl -k | grep -i 'remount'"
+done < <(findmnt -rno TARGET,FSTYPE,OPTIONS 2>/dev/null)
+
+# A FUSE mount whose daemon died (e.g. an app crashed while a backup was open)
+# stays in the mount table but every access fails with ENOTCONN.
+while read -r m fst; do
+    m="$(printf '%b' "$m")"
+    if stat -f -- "$m" 2>&1 >/dev/null | grep -q 'not connected'; then
+        warn "Stale FUSE mount: $m ($fst)" "Its program is gone. Release it: fusermount3 -u '$m' (as the user who mounted it)"
+    fi
+done < <(findmnt -rno TARGET,FSTYPE -t fuse,fuse.sshfs,fuseblk 2>/dev/null; findmnt -rno TARGET,FSTYPE 2>/dev/null | awk '$2 ~ /^fuse\./ && $2 != "fuse.sshfs"')
 
 # --------------------------------------------------------------- 8. snapshots
 section "Snapshots"

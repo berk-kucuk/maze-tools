@@ -356,7 +356,8 @@ fi
 if need maze-snapshots 1.1.0-6; then
     file_has "${P}/usr/bin/maze-enable-rollback" "--no-rebuild" "rollback mode can be switched on by the installer"
     if [[ -z "${PKGROOT}" && "$(findmnt -no FSTYPE / 2>/dev/null)" == btrfs ]]; then
-        if grep -qE 'rootflags=[^ ]*subvol=' /proc/cmdline; then
+        # subvol= or subvolid=, as any component of rootflags= (maze-snapshots >= 1.1.0-9).
+        if grep -qE '(^|[[:space:]])rootflags=([^[:space:]]*,)?subvol(id)?=' /proc/cmdline; then
             warn "root is pinned to a subvolume: 'maze-rollback' would not change what boots" "enable once: sudo maze-enable-rollback --apply, then reboot"
         else
             pass "rollback works: root comes from the btrfs default subvolume (no pin on the cmdline)"

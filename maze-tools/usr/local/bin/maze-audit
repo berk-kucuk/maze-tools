@@ -181,7 +181,8 @@ done
 grep -qE '(^| )root=' <<<"${CMDLINE}" && pass "root= present" || fail "root= missing from cmdline"
 # maze-installer >= 2.0.0-31 enables rollback mode at install (maze-enable-rollback):
 # no subvol pin, root comes from the btrfs default subvolume.
-if grep -qE 'rootflags=[^ ]*subvol=' <<<"${CMDLINE}"; then
+# A pin is subvol= or subvolid=, as any component of rootflags= (maze-snapshots >= 1.1.0-9).
+if grep -qE '(^|[[:space:]])rootflags=([^[:space:]]*,)?subvol(id)?=' <<<"${CMDLINE}"; then
     warn "root is pinned to a subvolume on the cmdline — 'maze-rollback' cannot take effect" "enable: sudo maze-enable-rollback --apply (then reboot once)"
 else
     pass "no subvolume pin on the cmdline (rollback mode: root = btrfs default subvolume)"
@@ -307,11 +308,16 @@ else
         *)          fail "Arch mkinitcpio preset hooks ${_mks:-?} but a preset is not the Maze empty one — its images would never be built" "fix: sudo ${_mkh} apply" ;;
     esac
 fi
-if [[ -f /etc/plymouth/plymouthd.conf ]] && grep -qE '^Theme=maze' /etc/plymouth/plymouthd.conf; then pass "plymouthd.conf Theme=maze"; else fail "plymouthd.conf does not set Theme=maze"; fi
+_pt="$(sed -n 's/^Theme=//p' /etc/plymouth/plymouthd.conf 2>/dev/null | tail -1)"
+case "${_pt}" in
+    maze|maze-*) [[ -d "/usr/share/plymouth/themes/${_pt}" ]] && pass "plymouthd.conf Theme=${_pt} (a maze-branding theme)" || fail "plymouthd.conf Theme=${_pt} but that theme is not installed" ;;
+    *) fail "plymouthd.conf does not select a Maze theme (Theme=${_pt:-unset})" ;;
+esac
 grep -qE '^ShowDelay=0' /etc/plymouth/plymouthd.conf 2>/dev/null && pass "plymouth ShowDelay=0" || warn "plymouth ShowDelay not 0"
 [[ -d /usr/share/plymouth/themes/maze ]] && pass "plymouth theme dir present" || fail "/usr/share/plymouth/themes/maze missing"
 if has plymouth-set-default-theme; then
-    _t="$(plymouth-set-default-theme 2>/dev/null)"; [[ "${_t}" == "maze" ]] && pass "plymouth-set-default-theme -> maze" || warn "plymouth-set-default-theme reports '${_t}'"
+    _t="$(plymouth-set-default-theme 2>/dev/null)"
+    case "${_t}" in maze|maze-*) pass "plymouth-set-default-theme -> ${_t}" ;; *) warn "plymouth-set-default-theme reports '${_t}' (not a Maze theme)" ;; esac
 fi
 
 # ======================================================== 4. boot chain =====
@@ -1057,10 +1063,20 @@ _ne="$(journalctl -b -p err -q --no-pager 2>/dev/null | wc -l)"
 [[ "${_ne}" -eq 0 ]] && pass "no error-priority journal entries this boot" || { warn "${_ne} error-priority journal lines this boot:"; show "journalctl -b -p err -q --no-pager -o short | tail -25" 25; }
 _nm="$(journalctl -b -q --no-pager -p warning -u 'maze-*' 2>/dev/null | wc -l)"; [[ "${_nm}" -eq 0 ]] && pass "no warnings from maze-* units" || { warn "${_nm} warning+ lines from maze-* units:"; show "journalctl -b -q --no-pager -p warning -u 'maze-*' | tail -15" 15; }
 _aa="$(journalctl -b -k -q 2>/dev/null | grep -c 'apparmor="DENIED"')"; [[ "${_aa}" -eq 0 ]] && pass "no AppArmor denials" || { info "${_aa} AppArmor DENIED events:"; show "journalctl -b -k -q | grep 'apparmor=\"DENIED\"' | sed -E 's/.*profile=\"([^\"]+)\".*name=\"([^\"]+)\".*/\\1 -> \\2/' | sort | uniq -c | sort -rn | head -8" 8; }
-_oops="$(journalctl -b -k -q 2>/dev/null | grep -ciE 'BUG:|Oops|Call Trace|general protection|kernel panic')"
-if [[ "${_oops}" -eq 0 ]]; then pass "no kernel BUG/Oops/Call Trace"; else
-    fail "${_oops} kernel BUG/Oops/Call-Trace lines this boot (WARNING lines and the faulting module below):"
-    show "journalctl -b -k -q -o short | grep -E 'WARNING: |BUG: |Oops|Call Trace|\[[a-z_0-9]+ [0-9a-f]{40}\]' | head -8" 8
+# BUG/Oops/GPF/panic are real kernel faults. A WARN_ON() also prints a Call
+# Trace but the kernel carries on; on its own (typically from an out-of-tree
+# driver such as nvidia-drm) it is a warning, not a failure.
+_kj="$(journalctl -b -k -q 2>/dev/null)"
+_oops="$(grep -ciE 'BUG:|Oops|general protection|kernel panic' <<<"${_kj}")"
+_ktr="$(grep -ciE 'Call Trace' <<<"${_kj}")"
+_kwarn="$(grep -cE 'WARNING: ' <<<"${_kj}")"
+if [[ "${_oops}" -eq 0 && "${_ktr}" -eq 0 ]]; then pass "no kernel BUG/Oops/Call Trace"
+elif [[ "${_oops}" -eq 0 ]]; then
+    warn "${_kwarn} kernel WARNING(s) with ${_ktr} Call Trace(s) this boot, no BUG/Oops (the warning and the faulting module below):"
+    show "journalctl -b -k -q -o short | grep -E 'WARNING: |Call Trace|\[[a-z_0-9]+ [0-9a-f]{40}\]' | head -8" 8
+else
+    fail "${_oops} kernel BUG/Oops/GPF/panic lines this boot (the fault and the faulting module below):"
+    show "journalctl -b -k -q -o short | grep -E 'WARNING: |BUG: |Oops|general protection|Call Trace|\[[a-z_0-9]+ [0-9a-f]{40}\]' | head -8" 8
 fi
 _oom="$(journalctl -b -q 2>/dev/null | grep -ciE 'out of memory|oom-kill|Killed process')"; [[ "${_oom}" -eq 0 ]] && pass "no OOM kills" || warn "${_oom} OOM-related lines this boot"
 _usb="$(journalctl -b -k -q 2>/dev/null | grep -ciE 'usb [0-9-]+: USB disconnect')"; info "USB disconnects this boot: ${_usb}"

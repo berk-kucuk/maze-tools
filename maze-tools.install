@@ -112,6 +112,18 @@ post_upgrade() {
     fi
     _migrate_guardd
     _retire_opensnitch
+    _refresh_sentinel_rules
+}
+
+# maze-sentinel-setup runs once (first boot), so a change to the audit rules it
+# writes would never reach an installed machine. Regenerate ONLY the rules on
+# upgrade — never the SUID/root-account baselines, which are the trusted
+# first-boot state. It rewrites and reloads only when the content changed.
+_refresh_sentinel_rules() {
+    [ -d /run/systemd/system ] || return 0
+    [ -e /var/lib/maze/sentinel/setup.done ] || return 0
+    [ -x /usr/local/bin/maze-sentinel-setup ] || return 0
+    /usr/local/bin/maze-sentinel-setup --rules-only 2>&1 | sed 's/^/>> maze-tools: /' || true
 }
 
 post_remove() {
