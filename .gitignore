@@ -5,3 +5,7 @@
 *.log
 __pycache__/
 *.pyc
+
+# --- Build artifacts, caches and local files ---
+dist-pkg/
+.env
