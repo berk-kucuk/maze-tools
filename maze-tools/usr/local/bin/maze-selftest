@@ -410,6 +410,8 @@ if need maze-tools 1.1.0-43; then
         else info "no authorized_keys baseline yet (created on the sentinel's next baseline run)"; fi
     fi
     file_has "${B}/maze-apply-wallpaper" "WallpaperApplied" "wallpaper is applied once per desktop, never forced again"
+    file_has "${B}/maze-apply-wallpaper" "subsystem-match=drm" "a monitor plugged in during the session gets the Maze wallpaper at once"
+    file_has "${B}/maze-apply-wallpaper" "pristine" "only Plasma's untouched stock desktop is converted, never a wallpaper the user chose"
     file_has "${B}/maze-gpu-driver" "kernel-default" "GPU driver check respects a pinned default kernel"
     if [[ -r "${B}/maze-audit" ]] && ! grep -q 'said360' "${B}/maze-audit"; then pass "maze-audit no longer expects said360"
     else fail "maze-audit still lists said360"; fi

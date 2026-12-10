@@ -1,6 +1,6 @@
-#!/bin/sh
-# maze-apply-wallpaper — put the Maze wallpaper on EVERY desktop (every screen),
-# on every login.
+#!/bin/bash
+# maze-apply-wallpaper — put the Maze wallpaper on EVERY desktop (every screen):
+# once at login, then again whenever a monitor is plugged in during the session.
 #
 # Since maze-wallpaper (2026-10) the Maze desktop uses its own wallpaper plugin,
 # com.mazelinux.wallpaper: the Maze wallpaper with active blur, plus live
@@ -8,19 +8,23 @@
 # package fall back to Active Blur (a2n.blur), as before.
 #
 # WHY: the skel sets the wallpaper plugin for a single desktop, but Plasma
-# falls back to a plain org.kde.image desktop when the skel's screen mapping
-# doesn't match the actual hardware (a VM, different monitors than the build
-# host, or — most importantly — a monitor plugged in AFTER first login). In those
-# cases only the primary screen gets Active Blur and the others get the plain
-# "Image" wallpaper. Re-applying through Plasma scripting on each login, AFTER the
-# desktops exist, guarantees blur on ALL screens, including hot-plugged ones.
+# gives every other desktop it creates the stock "Image" wallpaper: when the
+# skel's screen mapping doesn't match the actual hardware (a VM, different
+# monitors than the build host) and, most importantly, for a monitor plugged in
+# later, which gets a brand-new desktop.
 #
-# ONCE PER DESKTOP: each desktop Maze has handled is marked in its own config
-# ([MazeLinux] WallpaperApplied=1) and never touched again. This used to convert
-# every non-blur desktop on EVERY login, so a user who picked their own
-# wallpaper plugin (a photo via "Image", a slideshow…) had it silently put back
-# to Maze at the next login. A monitor plugged in later gets a NEW desktop with
-# no mark, so it is still converted — which is what this script exists for.
+# HOTPLUG: after the login pass the script stays running for the session and
+# listens for DRM (display) change events from udev. A plugged-in monitor is
+# given the Maze wallpaper within a few seconds, not at the next login.
+#
+# ONLY UNTOUCHED DESKTOPS: a desktop is converted only while it still shows
+# Plasma's stock wallpaper exactly as Plasma created it ("Image" plugin, no
+# picture chosen). Anything else is the user's choice and is left alone: a
+# photo picked in "Image", a slideshow, any other plugin. Every desktop looked
+# at is marked ([MazeLinux] WallpaperApplied=1) and never touched again.
+# Before 2026-12 the check was "not a Maze plugin", which on the next login
+# replaced a wallpaper the user had picked through System Settings on a
+# monitor plugged in during the previous session.
 set -u
 
 QDBUS=""
@@ -49,6 +53,12 @@ for (var i = 0; i < ds.length; i++) {
     var d = ds[i];
     d.currentConfigGroup = ["MazeLinux"];
     var handled = (d.readConfig("WallpaperApplied", "") == "1");
+    // Plasma'"'"'s own stock desktop: the Image plugin with no picture set.
+    var pristine = false;
+    if (d.wallpaperPlugin == "org.kde.image") {
+        d.currentConfigGroup = ["Wallpaper", "org.kde.image", "General"];
+        pristine = (String(d.readConfig("Image", "")) == "");
+    }
     if (d.wallpaperPlugin == "a2n.blur") {
         // Already blurred — leave it, except for one migration: older Maze wrote
         // the raw PNG inside the package as Image. Plasma then lists that file as
@@ -61,9 +71,7 @@ for (var i = 0; i < ds.length; i++) {
             d.writeConfig("Image", "file:///usr/share/wallpapers/Maze/");
             d.reloadConfig();
         }
-    } else if (d.wallpaperPlugin == "com.mazelinux.wallpaper") {
-        // Already Maze Wallpaper; what it shows is the Maze Wallpaper app'"'"'s call.
-    } else if (!handled && preferred == "com.mazelinux.wallpaper") {
+    } else if (!handled && pristine && preferred == "com.mazelinux.wallpaper") {
         d.wallpaperPlugin = "com.mazelinux.wallpaper";
         d.currentConfigGroup = ["Wallpaper", "com.mazelinux.wallpaper", "General"];
         d.writeConfig("Kind", "image");
@@ -72,7 +80,7 @@ for (var i = 0; i < ds.length; i++) {
         d.writeConfig("BlurRadius", 32);
         d.writeConfig("ActiveDim", 10);
         d.reloadConfig();
-    } else if (!handled) {
+    } else if (!handled && pristine) {
         d.wallpaperPlugin = "a2n.blur";
         d.currentConfigGroup = ["Wallpaper", "a2n.blur", "General"];
         d.writeConfig("ActiveBlur", true);
@@ -82,11 +90,43 @@ for (var i = 0; i < ds.length; i++) {
         d.writeConfig("SlidePaths", "/usr/share/wallpapers/");
         d.reloadConfig();
     }
+    // com.mazelinux.wallpaper: what it shows is the Maze Wallpaper app'"'"'s call.
     if (!handled) {
         d.currentConfigGroup = ["MazeLinux"];
         d.writeConfig("WallpaperApplied", "1");
     }
 }'
 
-"${QDBUS}" org.kde.plasmashell /PlasmaShell org.kde.PlasmaShell.evaluateScript "${SCRIPT}" >/dev/null 2>&1 || true
+apply() {
+    "${QDBUS}" org.kde.plasmashell /PlasmaShell org.kde.PlasmaShell.evaluateScript "${SCRIPT}" >/dev/null 2>&1 || true
+}
+
+apply
+
+# --- Hotplug watcher -------------------------------------------------------
+# One watcher per session: a second copy (started by hand, or a restarted
+# autostart) exits here instead of doubling the work.
+command -v udevadm >/dev/null 2>&1 || exit 0
+command -v flock >/dev/null 2>&1 || exit 0
+LOCK="${XDG_RUNTIME_DIR:-/tmp}/maze-apply-wallpaper.lock"
+exec 9>"${LOCK}" || exit 0
+flock -n 9 || exit 0
+
+# A plug-in sends a burst of DRM events; plasmashell creates the new desktop a
+# moment later. So: wait for the burst to end, then apply twice (2 s and 6 s
+# later) to also catch a slow desktop. apply only changes untouched desktops,
+# so the extra pass and an unplug event cost nothing.
+udevadm monitor --udev --subsystem-match=drm 2>/dev/null | while IFS= read -r line; do
+    case "${line}" in
+        UDEV*"["*) ;;   # "UDEV  [time] change /devices/.../drm/cardN (drm)"
+        *) continue ;;
+    esac
+    while IFS= read -r -t 2 _; do :; done
+    # plasmashell not answering (restarting, or the session is ending): skip
+    # this burst; the next login pass catches anything missed.
+    "${QDBUS}" org.kde.plasmashell /PlasmaShell org.kde.PlasmaShell.evaluateScript 'print(1)' >/dev/null 2>&1 || continue
+    apply
+    sleep 4
+    apply
+done
 exit 0

@@ -4,183 +4,891 @@ maze-control-center — Maze Linux OLED control dashboard.
 
 A persistent companion to the first-boot welcome app: where Welcome *informs*,
 the Control Center is the place to *check and act on* your system. It shows the
-live state of the security services, privacy (MAC randomisation, Tor), the local
-AI runtime and system maintenance.
+live state of the security services and Maze's own components, privacy (MAC
+randomisation, DNS, Tor, kill switches), the network, the local AI runtime,
+system health and maintenance.
 
-Privileged actions (starting/stopping/enabling system services, changing the MAC,
-updating the system) are NOT run by this app. Instead each one is presented as a
-ready-to-run command with a one-click Copy button, so nothing happens without the
-user deliberately running it in a terminal. Non-privileged information is read
-live via the shared maze_status helper.
+Actions come in two kinds:
+
+  * One click — anything systemd or polkit already guards narrowly: starting,
+    stopping or enabling a service (`systemctl` asks polkit for the
+    manage-units action on that one unit), launching an app, taking or listing
+    a snapshot and running the read-only health tools as administrator (pkexec
+    with a fixed command line). The polkit agent asks for the password where
+    the policy wants one; nothing runs as root inside this process.
+  * Copy — commands that change the system broadly or are hard to undo
+    (a full upgrade, a new package repository, exposing SSH) stay a command
+    with a Copy button, so they only happen when the user runs them.
+
+Every probe runs in a worker thread, so the window never stalls on a slow
+command, and the live meters poll only while the Overview is on screen.
+
+Options:  --tray   start hidden in the system tray (used by the login autostart)
 """
 from __future__ import annotations
 
+import html
+import json
 import os
+import re
+import shutil
 import sys
+import time
+import urllib.parse
 
 os.environ.setdefault("QT_QPA_PLATFORM", "xcb")
 
 sys.path.insert(0, "/usr/local/lib/maze")
 import maze_status  # noqa: E402
 import maze_ui as ui  # noqa: E402
-from maze_i18n import set_language, tr  # noqa: E402
-
-from PySide6.QtCore import QPoint, Qt, QTimer  # noqa: E402
-from PySide6.QtGui import QFont  # noqa: E402
+from maze_i18n import current_language, set_language, tr  # noqa: E402
+from PySide6.QtCore import (  # noqa: E402
+    QObject,
+    QPoint,
+    QProcess,
+    QRunnable,
+    Qt,
+    QThreadPool,
+    QTimer,
+    Signal,
+)
+from PySide6.QtGui import QAction, QFont  # noqa: E402
+from PySide6.QtNetwork import QLocalServer, QLocalSocket  # noqa: E402
 from PySide6.QtWidgets import (  # noqa: E402
     QApplication,
     QButtonGroup,
+    QDialog,
     QFrame,
     QGridLayout,
     QHBoxLayout,
     QLabel,
+    QMenu,
+    QMessageBox,
+    QPlainTextEdit,
     QPushButton,
     QScrollArea,
     QStackedWidget,
+    QSystemTrayIcon,
     QVBoxLayout,
     QWidget,
 )
 
-WIN_W, WIN_H = 980, 660
+APP_ID = "maze-control-center"
+WIN_W, WIN_H = 1000, 680
+WARN_AMBER = "#e0a458"
+UPDATE_STALE_DAYS = 14
+WATCH_INTERVAL_MS = 60_000
+
+CONFIG_PATH = os.path.expanduser("~/.config/maze/control-center.json")
+AUTOSTART_PATH = os.path.expanduser(f"~/.config/autostart/{APP_ID}.desktop")
+SELF_PATH = "/usr/local/bin/maze-control-center"
+
+_ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+
+# Maze's components: (name, package, unit or None, app binary or None, blurb).
+# A row appears only when the package or the app is installed.
+COMPONENTS: list[tuple[str, str, str | None, str | None, str]] = [
+    ("Maze Guard", "maze-guard", "maze-guard.service", "/usr/bin/maze-guard",
+     "Network security monitor: MITM, rogue devices, firewall."),
+    ("Qlam", "qlam", "qlamd.service", "/usr/bin/qlam",
+     "Malware scanner with real-time protection."),
+    ("Maze Cloak", "maze-cloak", "maze-cloak.service", "/usr/bin/maze-cloak",
+     "MAC address and network identity randomisation."),
+    ("Maze Sentinel", "maze-tools", "maze-sentinel.service", None,
+     "Alerts when sensitive system files change."),
+    ("Maze Secure Boot", "maze-secureboot", None, None,
+     "Signs the boot chain with this machine's own key."),
+    ("Maze Snapshots", "maze-snapshots", None, None,
+     "Btrfs snapshot before every package transaction."),
+    ("Maze Capsule", "maze-capsule", None, "/usr/bin/maze-capsule",
+     "Encrypted vault for private files."),
+    ("Maze AI", "maze-ai", None, "/usr/bin/maze-ai",
+     "Local assistant — nothing leaves the machine."),
+    ("Maze Hardware", "maze-tools", None, "/usr/local/bin/maze-hardware",
+     "Camera, microphone, Bluetooth, Wi-Fi and USB kill switches."),
+    ("Maze Kernel", "maze-tools", None, "/usr/local/bin/maze-kernel",
+     "Choose the kernel that boots by default."),
+    ("Maze Store", "maze-store", None, "/usr/bin/maze-store",
+     "Install apps from the Maze repository."),
+]
+
+APP_NAMES = {"maze-cloak": "Maze Cloak", "mullvad-vpn": "Mullvad VPN",
+             "protonvpn-app": "Proton VPN", "protonvpn": "Proton VPN"}
+
+TRANSLATION_ISSUES_URL = "https://github.com/berk-kucuk/maze-tools/issues/new"
+
+NAV = [
+    ("view-statistics", "Overview"),
+    (("package-x-generic", "applications-other", "emblem-system"), "Maze"),
+    ("security-high", "Security"),
+    ("user-identity", "Privacy"),
+    ("network-wired", "Network"),
+    ("applications-science", "AI"),
+    ("lock", "Hardening"),
+    ("computer", "System"),
+    ("applications-utilities", "Maintenance"),
+]
+PAGE = {label: i for i, (_icon, label) in enumerate(NAV)}
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Settings (background monitoring / autostart)
+# ─────────────────────────────────────────────────────────────────────────────
+def load_settings() -> dict:
+    try:
+        with open(CONFIG_PATH) as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def save_settings(data: dict) -> None:
+    try:
+        os.makedirs(os.path.dirname(CONFIG_PATH), exist_ok=True)
+        tmp = CONFIG_PATH + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(data, f, indent=2)
+        os.replace(tmp, CONFIG_PATH)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def set_autostart(on: bool) -> None:
+    try:
+        if on:
+            os.makedirs(os.path.dirname(AUTOSTART_PATH), exist_ok=True)
+            with open(AUTOSTART_PATH, "w") as f:
+                f.write(
+                    "[Desktop Entry]\nType=Application\n"
+                    "Name=Maze Control Center\n"
+                    f"Exec={SELF_PATH} --tray\n"
+                    f"Icon=/usr/share/pixmaps/{APP_ID}.svg\n"
+                    "X-GNOME-Autostart-enabled=true\nNoDisplay=true\n")
+        elif os.path.exists(AUTOSTART_PATH):
+            os.remove(AUTOSTART_PATH)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Background work
+# ─────────────────────────────────────────────────────────────────────────────
+class _Bridge(QObject):
+    finished = Signal(int, object)
+
+
+class _Job(QRunnable):
+    def __init__(self, bridge: _Bridge, token: int, fn) -> None:
+        super().__init__()
+        self._bridge, self._token, self._fn = bridge, token, fn
+
+    def run(self) -> None:
+        try:
+            result = self._fn()
+        except Exception as e:  # noqa: BLE001
+            result = e
+        try:
+            self._bridge.finished.emit(self._token, result)
+        except RuntimeError:
+            pass  # the window was closed while this probe ran
+
+
+class Async:
+    """Run a function on the thread pool; call back on the GUI thread."""
+
+    def __init__(self, parent: QObject) -> None:
+        self._bridge = _Bridge(parent)
+        self._bridge.finished.connect(self._done)
+        self._cbs: dict[int, object] = {}
+        self._n = 0
+
+    def run(self, fn, callback) -> None:
+        self._n += 1
+        self._cbs[self._n] = callback
+        QThreadPool.globalInstance().start(_Job(self._bridge, self._n, fn))
+
+    def _done(self, token: int, result) -> None:
+        cb = self._cbs.pop(token, None)
+        if cb is not None:
+            cb(result)
+
+
+def collect_snapshot() -> dict:
+    """Everything the pages show. Runs in a worker thread."""
+    ms = maze_status
+    pkgs = sorted({c[1] for c in COMPONENTS} | {"ollama", "snapper", "snap-pac"})
+    comp_units = [c[2] for c in COMPONENTS if c[2]]
+    details = ms.hardening_details()
+    snap = {
+        "security": ms.security_status(),
+        "secure_boot": ms.secure_boot_status(),
+        "sb_chain": ms.secure_boot_chain_signed(),
+        "hardening": details,
+        "score": ms.score_of(details),
+        "mac": ms.mac_randomization_enabled(),
+        "mac_config": ms.mac_config_randomized(),
+        "cloak": ms.cloak_status(),
+        "killswitch": ms.killswitch_status(),
+        "tor": ms.tor_status(),
+        "network": ms.network_info(),
+        "dns": ms.dns_status(),
+        "vpn": ms.vpn_active(),
+        "ports": ms.listening_ports(),
+        "ollama": ms.ollama_status(),
+        "models": ms.ollama_models(),
+        "versions": ms.package_versions(pkgs),
+        "units": ms.units_state(comp_units + ["ollama.service", "tor.service",
+                                              "sshd.service"]),
+        "facts": ms.system_facts(),
+        "gpu_meter": ms.gpu_usage_percent() is not None,
+        "failed": ms.failed_units(),
+        "boot_errors": ms.boot_errors(),
+        "journal_full": ms.can_read_system_journal(),
+        "disks": ms.disk_health(),
+        "batteries": ms.battery_health(),
+        "last_upgrade": ms.last_system_upgrade(),
+        "snapshots": ms.snapshot_info(),
+        "taken": time.time(),
+    }
+    return snap
+
+
+def collect_watch() -> dict:
+    """The small set the tray watcher compares between runs."""
+    return {
+        "security": maze_status.security_status(),
+        "failed": maze_status.failed_units(),
+        "dns": maze_status.dns_status(),
+    }
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Widgets
+# ─────────────────────────────────────────────────────────────────────────────
+def small_button(text: str, kind: str = "ghost") -> QPushButton:
+    btn = ui.pill_button(text, kind)
+    btn.setFixedHeight(30)
+    btn.setFont(ui.font(9, QFont.Medium))
+    return btn
+
+
+def section(text: str) -> QLabel:
+    lab = ui.plain_label(text)
+    lab.setStyleSheet(f"color: {ui.FAINT}; background: transparent;")
+    lab.setFont(QFont("Sans Serif", 9, QFont.Bold))
+    return lab
+
+
+_NO_DOT = object()
+
+
+def action_row(title: str, state=_NO_DOT, status: str = "", detail: str = "",
+               buttons: tuple[QPushButton, ...] = (),
+               color: str | None = None) -> QFrame:
+    """A pill row: status dot, title, optional detail line, status text and
+    action buttons. `state` True/False/None picks green/red/grey."""
+    row = QFrame()
+    row.setStyleSheet(f"QFrame {{ background: {ui.PILL_BG}; border-radius: 10px; }}")
+    lay = QHBoxLayout(row)
+    lay.setContentsMargins(14, 8, 10, 8)
+    lay.setSpacing(10)
+    tone = color or (ui.OK_GREEN if state is True else
+                     ui.BAD_RED if state is False else ui.UNK_GRAY)
+    if state is not _NO_DOT:
+        dot = QLabel("●")
+        dot.setStyleSheet(f"color: {tone}; background: transparent;")
+        dot.setFont(QFont("Sans Serif", 12))
+        lay.addWidget(dot, 0, Qt.AlignTop if detail else Qt.AlignVCenter)
+    col = QVBoxLayout()
+    col.setSpacing(2)
+    name = ui.plain_label(title)
+    name.setStyleSheet(f"color: {ui.TEXT}; background: transparent;")
+    name.setFont(QFont("Sans Serif", 10, QFont.Bold))
+    col.addWidget(name)
+    if detail:
+        d = ui.plain_label(detail)
+        d.setWordWrap(True)
+        d.setStyleSheet(f"color: {ui.FAINT}; background: transparent;")
+        d.setFont(QFont("Sans Serif", 9))
+        col.addWidget(d)
+    lay.addLayout(col, 1)
+    if status:
+        st = ui.plain_label(status)
+        st.setStyleSheet(f"color: {tone if state is not _NO_DOT else ui.DIM};"
+                         " background: transparent;")
+        st.setFont(QFont("Sans Serif", 10, QFont.Bold))
+        lay.addWidget(st)
+    for b in buttons:
+        lay.addWidget(b)
+    return row
 
 
 def summary_card(icon: str | tuple, title: str, value: str, tone: str) -> QFrame:
     card = QFrame()
     card.setStyleSheet(
-        f"QFrame {{ background: {ui.PILL_BG}; border-radius: 14px;"
-        " border: none; }"
-    )
+        f"QFrame {{ background: {ui.PILL_BG}; border-radius: 14px; border: none; }}")
     lay = QVBoxLayout(card)
     lay.setContentsMargins(18, 16, 18, 16)
     lay.setSpacing(4)
     lay.addWidget(ui.icon_label(icon, 26))
-    val = QLabel(value)
+    val = ui.plain_label(value)
     val.setStyleSheet(f"color: {tone}; background: transparent;")
     val.setFont(QFont("Sans Serif", 17, QFont.Bold))
     lay.addWidget(val)
-    name = QLabel(title)
+    name = ui.plain_label(title)
     name.setStyleSheet(f"color: {ui.DIM}; background: transparent;")
     name.setFont(QFont("Sans Serif", 9))
     lay.addWidget(name)
     return card
 
 
+def score_tone(score: int) -> str:
+    return ui.OK_GREEN if score >= 80 else (WARN_AMBER if score >= 50 else ui.BAD_RED)
+
+
+def days_ago(ts: float | None) -> int | None:
+    return None if ts is None else max(0, int((time.time() - ts) // 86400))
+
+
+def ago_text(ts: float | None) -> str:
+    d = days_ago(ts)
+    if d is None:
+        return tr("Unknown")
+    if d == 0:
+        return tr("Today")
+    if d == 1:
+        return tr("Yesterday")
+    return tr("{n} days ago").format(n=d)
+
+
+DIALOG_CSS = f"""
+    QDialog {{ background: {ui.PANEL_BLACK}; }}
+    QPlainTextEdit {{ background: #0c0d10; color: {ui.TEXT}; border: 1px solid
+                      rgba(255,255,255,0.10); border-radius: 10px; padding: 8px; }}
+    QLabel {{ color: {ui.TEXT}; background: transparent; }}
+"""
+
+
+class OutputDialog(QDialog):
+    """Runs one fixed command and streams its output as plain text."""
+
+    def __init__(self, parent: QWidget, title: str, program: str | None,
+                 args: list[str], on_finished=None,
+                 text: str | None = None, note: str = "") -> None:
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        self.resize(780, 500)
+        self.setStyleSheet(DIALOG_CSS)
+        self._on_finished = on_finished
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(18, 16, 18, 16)
+        lay.setSpacing(10)
+        head = ui.plain_label(title)
+        head.setFont(QFont("Sans Serif", 13, QFont.Bold))
+        lay.addWidget(head)
+        self._state = ui.plain_label(tr("Running…"))
+        self._state.setStyleSheet(f"color: {ui.DIM};")
+        lay.addWidget(self._state)
+        self._out = QPlainTextEdit()
+        self._out.setReadOnly(True)
+        self._out.setFont(QFont(ui.MONO, 9))
+        self._out.setLineWrapMode(QPlainTextEdit.NoWrap)
+        lay.addWidget(self._out, 1)
+        bar = QHBoxLayout()
+        bar.addStretch(1)
+        copy = small_button(f"⧉  {tr('Copy')}")
+        copy.clicked.connect(
+            lambda: QApplication.clipboard().setText(self._out.toPlainText()))
+        close = small_button(tr("Close"), "primary")
+        close.clicked.connect(self.close)
+        bar.addWidget(copy)
+        bar.addWidget(close)
+        lay.addLayout(bar)
+
+        self._proc = QProcess(self)
+        if program is None:
+            # Static text already collected by a probe; nothing to run.
+            self._state.setText(note)
+            self._state.setVisible(bool(note))
+            self._out.setPlainText(text or "")
+            return
+        self._proc.setProcessChannelMode(QProcess.MergedChannels)
+        self._proc.readyReadStandardOutput.connect(self._read)
+        self._proc.finished.connect(self._finished)
+        self._proc.errorOccurred.connect(self._error)
+        self._proc.start(program, args)
+
+    def _read(self) -> None:
+        data = bytes(self._proc.readAllStandardOutput()).decode(errors="replace")
+        self._out.moveCursor(self._out.textCursor().MoveOperation.End)
+        self._out.insertPlainText(_ANSI.sub("", data))
+        self._out.ensureCursorVisible()
+
+    def _finished(self, code: int, _status) -> None:
+        if code == 126 or code == 127:
+            msg = tr("Cancelled or not authorised.")
+        else:
+            msg = tr("Finished (exit code {code}).").format(code=code)
+        self._state.setText(msg)
+        if self._on_finished:
+            self._on_finished(code)
+
+    def _error(self, err) -> None:
+        if err == QProcess.FailedToStart:
+            self._state.setText(tr("Could not start the command."))
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        if self._proc.state() != QProcess.NotRunning:
+            self._proc.terminate()
+        super().closeEvent(event)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Main window
+# ─────────────────────────────────────────────────────────────────────────────
 class ControlCenter(QWidget):
-    def __init__(self) -> None:
+    def __init__(self, start_hidden: bool = False) -> None:
         super().__init__()
         self._drag_offset: QPoint | None = None
+        self._snap: dict | None = None
+        self._collecting = False
+        self._meter_busy = False
+        self._meters: dict = {}
+        self._nav_group: QButtonGroup | None = None
+        self._watch_prev: dict | None = None
+        self._watch_busy = False
+        self._updates: tuple | None | str = "unknown"  # set by Check for updates
+        self._procs: list[QProcess] = []
+        self._settings = load_settings()
+        self._async = Async(self)
+        self._quitting = False
+
         self.setWindowTitle("Maze Control Center")
         self.setWindowIcon(ui.logo_icon())
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowSystemMenuHint)
         self.setAttribute(Qt.WA_TranslucentBackground)
-        self.setFixedSize(WIN_W, WIN_H)
+        h = ui.fit_height(WIN_H)
+        self.setFixedSize(WIN_W, h)
 
         root = ui.Glass(ui.make_watermark(), self)
-        root.setGeometry(0, 0, WIN_W, WIN_H)
+        root.setGeometry(0, 0, WIN_W, h)
         self._row = QHBoxLayout(root)
         self._row.setContentsMargins(0, 0, 0, 0)
         self._row.setSpacing(0)
         self._row.addWidget(self._build_sidebar())
         self._row.addWidget(self._build_content(), 1)
 
-        # Live meters tick every 2s; cpu% needs a prior sample, so prime once.
+        # cpu% is a delta between two /proc/stat samples: take the baseline now
+        # so the first meter update (right after the first snapshot) is real.
         maze_status.cpu_usage_percent()
+        # Live meters: polled only while the Overview is visible.
         self._meter_timer = QTimer(self)
         self._meter_timer.setInterval(2000)
         self._meter_timer.timeout.connect(self._refresh_meters)
         self._meter_timer.start()
 
+        # Tray + background watcher.
+        self._tray: QSystemTrayIcon | None = None
+        self._watch_timer = QTimer(self)
+        self._watch_timer.setInterval(WATCH_INTERVAL_MS)
+        self._watch_timer.timeout.connect(self._watch_tick)
+        self._apply_background(self._settings.get("background", False) or start_hidden)
+
+        self.refresh()
+
+    # -- data -----------------------------------------------------------------
+    def refresh(self) -> None:
+        if self._collecting:
+            self._refresh_again = True  # an action finished mid-collection
+            return
+        self._refresh_again = False
+        self._collecting = True
+        if hasattr(self, "_refresh_btn"):
+            self._refresh_btn.setEnabled(False)
+            self._refresh_btn.setText(f"⟳  {tr('Refreshing…')}")
+        self._async.run(collect_snapshot, self._snapshot_ready)
+
+    def _snapshot_ready(self, snap) -> None:
+        self._collecting = False
+        if isinstance(snap, Exception):
+            snap = self._snap or {}
+        self._snap = snap
+        self._build_pages()
+        self._reset_refresh_button()
+        self._refresh_meters(force=True)
+        if getattr(self, "_refresh_again", False):
+            self.refresh()
+
+    def _reset_refresh_button(self) -> None:
+        if hasattr(self, "_refresh_btn"):
+            self._refresh_btn.setEnabled(True)
+            self._refresh_btn.setText(f"⟳  {tr('Refresh')}")
+
     def _set_language(self, code: str) -> None:
         set_language(code)
         self._rebuild_ui()
+        # Probe labels carry translated strings: read them again.
+        self._snap = None
+        self._build_pages()
+        self.refresh()
+        if self._tray is not None:
+            self._tray.setContextMenu(self._tray_menu())
 
     def _rebuild_ui(self) -> None:
-        """Tear down sidebar + content and rebuild them in the active language."""
+        """Tear down sidebar + content and rebuild them in the active language,
+        keeping the page the user was on."""
+        idx = self._stack.currentIndex() if hasattr(self, "_stack") else 0
+        self._stack_index_wanted = idx
+        old_group = self._nav_group
         while self._row.count():
             item = self._row.takeAt(0)
             w = item.widget()
             if w is not None:
                 w.setParent(None)
                 w.deleteLater()
-        self._row.addWidget(self._build_sidebar())
+        if old_group is not None:
+            old_group.deleteLater()
+        self._row.addWidget(self._build_sidebar(idx))
         self._row.addWidget(self._build_content(), 1)
 
-    def _refresh_meters(self) -> None:
-        meters = getattr(self, "_meters", None)
-        if not meters:
+    def _refresh_meters(self, force: bool = False) -> None:
+        if not self._meters or self._meter_busy:
             return
-        for mdef in maze_status.live_metrics():
-            meter = meters.get(mdef["key"])
+        if not force and (not self.isVisible() or self.isMinimized()
+                          or self._stack.currentIndex() != PAGE["Overview"]):
+            return
+        self._meter_busy = True
+        self._async.run(maze_status.live_metrics, self._meters_ready)
+
+    def _meters_ready(self, metrics) -> None:
+        self._meter_busy = False
+        if isinstance(metrics, Exception):
+            return
+        for mdef in metrics:
+            meter = self._meters.get(mdef["key"])
             if meter is not None:
-                meter.update_value(mdef["percent"], mdef["detail"])
+                try:
+                    meter.update_value(mdef["percent"], mdef["detail"])
+                except RuntimeError:  # widget deleted by a rebuild meanwhile
+                    pass
+
+    # -- actions --------------------------------------------------------------
+    def _go(self, page: str) -> None:
+        i = PAGE[page]
+        self._stack.setCurrentIndex(i)
+        btn = self._nav_group.button(i) if self._nav_group else None
+        if btn is not None:
+            btn.setChecked(True)
+
+    def _launch(self, program: str) -> None:
+        if not program or not shutil.which(program) and not os.path.exists(program):
+            QMessageBox.warning(self, "Maze Control Center",
+                                tr("{app} is not installed.").format(app=program))
+            return
+        QProcess.startDetached(program, [])
+
+    def _run(self, program: str, args: list[str], done_msg: str = "",
+             refresh: bool = True) -> None:
+        """Run a one-click privileged action (polkit asks where needed)."""
+        proc = QProcess(self)
+        self._procs.append(proc)
+
+        def finished(code: int, _st) -> None:
+            err = bytes(proc.readAllStandardError()).decode(errors="replace").strip()
+            if proc in self._procs:
+                self._procs.remove(proc)
+            proc.deleteLater()
+            low = err.lower()
+            if code != 0:
+                if ("authentication required" in low or "not authorized" in low
+                        or "access denied" in low
+                        or "dismissed" in low or code in (126, 127)):
+                    pass  # the user said no: not an error to show back
+                else:
+                    QMessageBox.warning(self, "Maze Control Center",
+                                        err or tr("The action failed."))
+            elif done_msg and self._tray is not None:
+                self._tray.showMessage("Maze Control Center", done_msg,
+                                       QSystemTrayIcon.Information, 4000)
+            if refresh:
+                self.refresh()
+
+        proc.finished.connect(finished)
+        proc.start(program, args)
+
+    def _unit_action(self, verb: list[str], units: list[str],
+                     confirm: str | None = None) -> None:
+        if confirm and QMessageBox.question(
+                self, "Maze Control Center", confirm,
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            return
+        # qlamd is started on demand over D-Bus and ships disabled on purpose:
+        # start it, never enable it.
+        if verb[:1] == ["enable"] and "qlamd.service" in units:
+            units = [u for u in units if u != "qlamd.service"]
+            self._run("systemctl", ["start", "--", "qlamd.service"])
+            if not units:
+                return
+        self._run("systemctl", [*verb, "--", *units])
+
+    def _unit_buttons(self, label: str, unit: str, state) -> tuple:
+        if state is True:
+            b = small_button(tr("Stop"), "danger")
+            b.clicked.connect(lambda: self._unit_action(
+                ["stop"], [unit],
+                tr("Stop {name}? It stays off until you start it again or "
+                   "reboot.").format(name=label)))
+            return (b,)
+        if state is False:
+            b = small_button(tr("Start"), "primary")
+            b.clicked.connect(lambda: self._unit_action(["enable", "--now"], [unit]))
+            return (b,)
+        return ()
+
+    def _dialog(self, title: str, program: str, args: list[str],
+                refresh: bool = False) -> None:
+        dlg = OutputDialog(self, title, program, args,
+                           on_finished=(lambda _c: self.refresh()) if refresh else None)
+        dlg.setAttribute(Qt.WA_DeleteOnClose)
+        dlg.show()
+
+    def _copy_button(self, command: str) -> QPushButton:
+        b = small_button(f"⧉  {tr('Copy')}")
+
+        def copy() -> None:
+            QApplication.clipboard().setText(command)
+            b.setText(f"✓  {tr('Copied')}")
+            QTimer.singleShot(1600, lambda: b.setText(f"⧉  {tr('Copy')}"))
+        b.clicked.connect(copy)
+        return b
+
+    def _open_button(self, program: str, text: str | None = None) -> QPushButton:
+        b = small_button(text or tr("Open"))
+        b.clicked.connect(lambda: self._launch(program))
+        return b
+
+    @staticmethod
+    def _command_available(command: str) -> bool:
+        words = [w for w in command.split() if w not in ("sudo",)]
+        return bool(words) and shutil.which(words[0]) is not None
+
+    def _command_row(self, col: QVBoxLayout, label: str, command: str) -> None:
+        """A copy-command row, shown only when its program is installed."""
+        if self._command_available(command):
+            col.addWidget(ui.CommandRow(label, command))
+
+    # -- updates / snapshots --------------------------------------------------
+    def _check_updates(self) -> None:
+        self._updates = "checking"
+        self._build_pages()
+        self._async.run(maze_status.pending_updates, self._updates_ready)
+
+    def _updates_ready(self, res) -> None:
+        self._updates = None if isinstance(res, Exception) else res
+        if self._updates is None:
+            self._updates = "failed"
+        self._build_pages()
+
+    def _show_updates(self) -> None:
+        if not isinstance(self._updates, tuple):
+            return
+        dlg = QDialog(self)
+        dlg.setWindowTitle(tr("Available updates"))
+        dlg.setStyleSheet(DIALOG_CSS)
+        dlg.resize(620, 460)
+        lay = QVBoxLayout(dlg)
+        txt = QPlainTextEdit("\n".join(self._updates[1]))
+        txt.setReadOnly(True)
+        txt.setFont(QFont(ui.MONO, 9))
+        lay.addWidget(txt)
+        dlg.setAttribute(Qt.WA_DeleteOnClose)
+        dlg.show()
+
+    def _take_snapshot(self) -> None:
+        self._run("pkexec", ["/usr/bin/snapper", "-c", "root", "create",
+                             "--description", "Maze Control Center",
+                             "--cleanup-algorithm", "number"],
+                  done_msg=tr("Snapshot created."))
+
+    # -- background monitoring ------------------------------------------------
+    def _tray_menu(self) -> QMenu:
+        menu = QMenu(self)
+        a_open = QAction(tr("Open Control Center"), menu)
+        a_open.triggered.connect(self.bring_to_front)
+        a_ref = QAction(tr("Refresh"), menu)
+        a_ref.triggered.connect(self.refresh)
+        a_quit = QAction(tr("Quit"), menu)
+        a_quit.triggered.connect(self.quit_app)
+        menu.addAction(a_open)
+        menu.addAction(a_ref)
+        menu.addSeparator()
+        menu.addAction(a_quit)
+        return menu
+
+    def _apply_background(self, on: bool) -> None:
+        app = QApplication.instance()
+        if on and QSystemTrayIcon.isSystemTrayAvailable():
+            if self._tray is None:
+                self._tray = QSystemTrayIcon(ui.logo_icon(), self)
+                self._tray.setToolTip("Maze Control Center")
+                self._tray.activated.connect(self._tray_activated)
+            self._tray.setContextMenu(self._tray_menu())
+            self._tray.show()
+            app.setQuitOnLastWindowClosed(False)
+            self._watch_timer.start()
+            self._watch_tick()
+        else:
+            self._watch_timer.stop()
+            if self._tray is not None:
+                self._tray.hide()
+                self._tray.deleteLater()
+                self._tray = None
+            app.setQuitOnLastWindowClosed(True)
+            self._watch_prev = None
+
+    def _tray_activated(self, reason) -> None:
+        if reason in (QSystemTrayIcon.Trigger, QSystemTrayIcon.DoubleClick):
+            if self.isVisible() and not self.isMinimized():
+                self.hide()
+            else:
+                self.bring_to_front()
+
+    def _watch_tick(self) -> None:
+        if self._watch_busy:
+            return
+        self._watch_busy = True
+        self._async.run(collect_watch, self._watch_ready)
+
+    def _watch_ready(self, cur) -> None:
+        self._watch_busy = False
+        if isinstance(cur, Exception) or self._tray is None:
+            return
+        prev, self._watch_prev = self._watch_prev, cur
+        if prev is None:
+            return
+        alerts: list[str] = []
+        before = {u: s for _l, u, s in prev["security"]}
+        for label, unit, state in cur["security"]:
+            if before.get(unit) is True and state is not True:
+                alerts.append(tr("{name} has stopped.").format(name=label))
+        new_failed = [u for u in cur["failed"] if u not in prev["failed"]]
+        if new_failed:
+            alerts.append(tr("Failed: {units}").format(units=", ".join(new_failed[:3])))
+        if cur["dns"].get("leak") and not prev["dns"].get("leak"):
+            alerts.append(tr("DNS queries are bypassing the VPN."))
+        if alerts:
+            self._tray.showMessage(tr("Maze Control Center — attention"),
+                                   "\n".join(alerts), QSystemTrayIcon.Warning, 10000)
+            if self.isVisible():
+                self.refresh()
+
+    def _toggle_background(self) -> None:
+        on = not self._settings.get("background", False)
+        self._settings["background"] = on
+        if not on:
+            self._settings["autostart"] = False
+            set_autostart(False)
+        save_settings(self._settings)
+        self._apply_background(on)
+        self._build_pages()
+
+    def _toggle_autostart(self) -> None:
+        on = not self._settings.get("autostart", False)
+        self._settings["autostart"] = on
+        if on and not self._settings.get("background", False):
+            self._settings["background"] = True
+            self._apply_background(True)
+        save_settings(self._settings)
+        set_autostart(on)
+        self._build_pages()
+
+    def bring_to_front(self) -> None:
+        if not self.isVisible():
+            self.show_centered()
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+        self.refresh()
+
+    def quit_app(self) -> None:
+        self._quitting = True
+        if self._tray is not None:
+            self._tray.hide()
+        QApplication.instance().quit()
 
     # -- shell ----------------------------------------------------------------
-    def _build_sidebar(self) -> QWidget:
+    def _build_sidebar(self, current: int = 0) -> QWidget:
         bar = QFrame()
         bar.setFixedWidth(210)
         bar.setStyleSheet("QFrame { background: rgba(255,255,255,0.025); }")
         lay = QVBoxLayout(bar)
-        lay.setContentsMargins(16, 26, 16, 20)
-        lay.setSpacing(6)
+        lay.setContentsMargins(16, 20, 16, 16)
+        lay.setSpacing(3)
 
         logo = QLabel()
         logo.setAlignment(Qt.AlignCenter)
         logo.setStyleSheet("background: transparent;")
         pm = ui.logo_pixmap()
         if not pm.isNull():
-            logo.setPixmap(pm.scaled(64, 64, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+            logo.setPixmap(pm.scaled(48, 48, Qt.KeepAspectRatio, Qt.SmoothTransformation))
         lay.addWidget(logo, 0, Qt.AlignHCenter)
-        word = QLabel(tr("Control Center"))
+        word = ui.plain_label(tr("Control Center"))
         word.setAlignment(Qt.AlignCenter)
         word.setStyleSheet(f"color: {ui.TEXT}; background: transparent;")
         word.setFont(QFont("Sans Serif", 12, QFont.Bold))
         lay.addWidget(word)
-        lay.addSpacing(16)
+        lay.addSpacing(10)
 
         self._nav_group = QButtonGroup(self)
         self._nav_group.setExclusive(True)
-        for i, (icon, label) in enumerate([
-            ("view-statistics", "Overview"),
-            ("security-high", "Security"),
-            ("user-identity", "Privacy"),
-            ("network-wired", "Network"),
-            ("applications-science", "AI"),
-            ("lock", "Hardening"),
-            ("applications-utilities", "Maintenance"),
-        ]):
+        for i, (icon, label) in enumerate(NAV):
             btn = ui.NavButton(icon, tr(label))
+            btn.setFixedHeight(38)
             self._nav_group.addButton(btn, i)
             lay.addWidget(btn)
-            if i == 0:
+            if i == current:
                 btn.setChecked(True)
-        self._nav_group.idClicked.connect(lambda i: self._stack.setCurrentIndex(i))
+        self._nav_group.idClicked.connect(self._nav_clicked)
         lay.addStretch(1)
-        lang = QLabel(tr("Language"))
+        lang = ui.plain_label(tr("Language"))
         lang.setStyleSheet(f"color: {ui.FAINT}; background: transparent;")
         lang.setFont(QFont("Sans Serif", 8, QFont.Bold))
         lay.addWidget(lang)
         lay.addWidget(ui.language_toggle(self._set_language))
+        # Nobody reviews every language before a release, so ask the people
+        # who read it every day. The issue title names the language.
+        query = urllib.parse.urlencode(
+            {"title": f"[{current_language()}] Translation: "})
+        report = QLabel(
+            html.escape(tr("Spotted a wrong or awkward translation? Please let "
+                           "us know — every report helps."))
+            + f'<br><a href="{TRANSLATION_ISSUES_URL}?{html.escape(query)}" '
+            f'style="color: {ui.TEXT};">'
+            + html.escape(tr("Report a translation issue")) + "</a>")
+        report.setTextFormat(Qt.RichText)
+        report.setOpenExternalLinks(True)
+        report.setWordWrap(True)
+        report.setStyleSheet(f"color: {ui.FAINT}; background: transparent;"
+                             " font-size: 8pt; padding-top: 6px;")
+        lay.addWidget(report)
         return bar
+
+    def _nav_clicked(self, i: int) -> None:
+        self._stack.setCurrentIndex(i)
+        if i == PAGE["Overview"]:
+            self._refresh_meters(force=True)
 
     def _build_content(self) -> QWidget:
         wrap = QFrame()
         wrap.setStyleSheet("QFrame { background: transparent; }")
         outer = QVBoxLayout(wrap)
-        outer.setContentsMargins(30, 18, 30, 22)
+        outer.setContentsMargins(30, 14, 30, 18)
         outer.setSpacing(0)
 
         bar = QHBoxLayout()
         bar.addStretch(1)
-        close = QPushButton("✕")
-        close.setCursor(Qt.PointingHandCursor)
-        close.setFixedSize(30, 30)
-        close.setStyleSheet(
-            f"""
-            QPushButton {{ color: {ui.DIM}; background: transparent; border: none;
-                           font-size: 16px; border-radius: 15px; }}
-            QPushButton:hover {{ color: white; background: rgba(224,68,68,0.25); }}
-            """
-        )
+        close = ui.CloseButton(30)
         close.clicked.connect(self.close)
         bar.addWidget(close)
         outer.addLayout(bar)
@@ -189,29 +897,43 @@ class ControlCenter(QWidget):
         outer.addWidget(self._stack, 1)
         self._build_pages()
 
-        outer.addSpacing(12)
+        outer.addSpacing(10)
         outer.addLayout(self._build_footer())
         return wrap
 
     def _build_pages(self) -> None:
-        idx = self._stack.currentIndex() if self._stack.count() else 0
+        idx = getattr(self, "_stack_index_wanted", None)
+        if idx is None:
+            idx = self._stack.currentIndex() if self._stack.count() else 0
+        self._stack_index_wanted = None
         while self._stack.count():
             w = self._stack.widget(0)
             self._stack.removeWidget(w)
             w.deleteLater()
-        self._stack.addWidget(self._page_overview())
-        self._stack.addWidget(self._page_security())
-        self._stack.addWidget(self._page_privacy())
-        self._stack.addWidget(self._page_network())
-        self._stack.addWidget(self._page_ai())
-        self._stack.addWidget(self._page_hardening())
-        self._stack.addWidget(self._page_maintenance())
-        self._stack.setCurrentIndex(idx)
+        self._meters = {}
+        if self._snap is None:
+            for _ in NAV:
+                page, col = self._scroll_page()
+                col.addWidget(ui.heading(tr("Reading system status…")))
+                col.addStretch(1)
+                self._stack.addWidget(page)
+        else:
+            for build in (self._page_overview, self._page_maze, self._page_security,
+                          self._page_privacy, self._page_network, self._page_ai,
+                          self._page_hardening, self._page_system,
+                          self._page_maintenance):
+                try:
+                    self._stack.addWidget(build())
+                except Exception as e:  # noqa: BLE001 — one bad probe ≠ dead app
+                    page, col = self._scroll_page()
+                    col.addWidget(ui.paragraph(tr("This page could not be shown: {err}")
+                                               .format(err=e)))
+                    col.addStretch(1)
+                    self._stack.addWidget(page)
+        self._stack.setCurrentIndex(min(idx, self._stack.count() - 1))
 
     @staticmethod
     def _scroll_page() -> tuple[QWidget, QVBoxLayout]:
-        # A real scroll area: pages whose content is taller than the window (e.g.
-        # Network) now scroll instead of squashing their widgets together.
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.NoFrame)
@@ -229,65 +951,97 @@ class ControlCenter(QWidget):
         inner = QWidget()
         inner.setStyleSheet("background: transparent;")
         col = QVBoxLayout(inner)
-        col.setContentsMargins(0, 0, 8, 0)   # leave room for the scrollbar
-        col.setSpacing(9)
+        col.setContentsMargins(0, 0, 8, 0)
+        col.setSpacing(8)
         scroll.setWidget(inner)
         return scroll, col
 
     # -- pages ----------------------------------------------------------------
+    def _attention(self) -> list[tuple[str, str, str]]:
+        """(text, page, tone) items that need the user's attention."""
+        s = self._snap
+        items: list[tuple[str, str, str]] = []
+        for d in s["hardening"]:
+            if not d["ok"]:
+                items.append((tr("Check failed: {label}").format(label=d["label"]),
+                              "Hardening", WARN_AMBER))
+        if s["failed"]:
+            items.append((tr("{n} failed service(s): {units}").format(
+                n=len(s["failed"]), units=", ".join(s["failed"][:3])),
+                "System", ui.BAD_RED))
+        for disk in s["disks"]:
+            if disk["ok"] is False:
+                items.append((tr("Drive problem: {model}").format(model=disk["model"]),
+                              "System", ui.BAD_RED))
+        d = days_ago(s["last_upgrade"])
+        if d is not None and d >= UPDATE_STALE_DAYS:
+            items.append((tr("Last full system update was {n} days ago").format(n=d),
+                          "Maintenance", WARN_AMBER))
+        exposed = [p for p in s["ports"] if p["exposed"] and p["proto"] == "tcp"]
+        if exposed:
+            items.append((tr("{n} service(s) reachable from the network").format(
+                n=len(exposed)), "Network", WARN_AMBER))
+        return items
+
     def _page_overview(self) -> QWidget:
+        s = self._snap
         page, col = self._scroll_page()
         col.addWidget(ui.heading(tr("Overview")))
         col.addWidget(ui.paragraph(tr("A live snapshot of your Maze system.")))
         col.addSpacing(4)
 
-        # Live resource meters (auto-refreshed by self._meter_timer).
-        self._meters = {}
         meters = QHBoxLayout()
         meters.setSpacing(12)
-        for mdef in maze_status.live_metrics():
-            mw = ui.Meter(mdef["icon"], mdef["label"])
-            mw.update_value(mdef["percent"], mdef["detail"])
-            self._meters[mdef["key"]] = mw
+        keys = [("cpu", "cpu", tr("CPU")), ("mem", "memory", tr("Memory")),
+                ("disk", "drive-harddisk-root", tr("Disk"))]
+        if s.get("gpu_meter"):
+            keys.append(("gpu", "video-display", tr("GPU")))
+        for key, icon, label in keys:
+            mw = ui.Meter(icon, label)
+            self._meters[key] = mw
             meters.addWidget(mw)
         col.addLayout(meters)
-        col.addSpacing(12)
+        col.addSpacing(10)
 
-        sec = maze_status.security_status()
-        running = sum(1 for _, _, s in sec if s is True)
+        sec = s["security"]
+        running = sum(1 for _, _, st in sec if st is True)
         total = len(sec)
         sec_tone = ui.OK_GREEN if running == total else (
-            ui.BAD_RED if running == 0 else ui.TEXT)
-        mac = maze_status.mac_randomization_enabled()
-        ai_on = maze_status.ollama_status()
-        _checks, score = maze_status.hardening_report()
-        score_tone = (ui.OK_GREEN if score >= 80 else
-                      ("#e0a458" if score >= 50 else ui.BAD_RED))
-
+            ui.BAD_RED if running == 0 else WARN_AMBER)
+        vpn_on = s["vpn"][0]
+        d = days_ago(s["last_upgrade"])
         grid = QGridLayout()
         grid.setSpacing(12)
         grid.addWidget(summary_card("security-high", tr("Security services"),
                                     f"{running}/{total}", sec_tone), 0, 0)
         grid.addWidget(summary_card("lock", tr("Hardening score"),
-                                    f"{score}%", score_tone), 0, 1)
-        grid.addWidget(summary_card("network-card", tr("MAC randomisation"),
-                                    tr("On") if mac else tr("Off"),
-                                    ui.OK_GREEN if mac else ui.BAD_RED), 0, 2)
-        ai_val = (tr("On") if ai_on else tr("Off"))
-        grid.addWidget(summary_card("applications-science", tr("Local AI (Ollama)"),
-                                    ai_val,
-                                    ui.OK_GREEN if ai_on else ui.UNK_GRAY), 0, 3)
+                                    f"{s['score']}%", score_tone(s["score"])), 0, 1)
+        grid.addWidget(summary_card("network-vpn", tr("VPN"),
+                                    tr("On") if vpn_on else tr("Off"),
+                                    ui.OK_GREEN if vpn_on else ui.UNK_GRAY), 0, 2)
+        grid.addWidget(summary_card(
+            "system-software-update", tr("Last update"), ago_text(s["last_upgrade"]),
+            ui.UNK_GRAY if d is None else
+            (ui.OK_GREEN if d < UPDATE_STALE_DAYS else WARN_AMBER)), 0, 3)
         col.addLayout(grid)
+        col.addSpacing(8)
 
-        col.addSpacing(12)
-        hw = QLabel(tr("Hardware & system"))
-        hw.setStyleSheet(f"color: {ui.FAINT}; background: transparent;")
-        hw.setFont(QFont("Sans Serif", 9, QFont.Bold))
-        col.addWidget(hw)
+        col.addWidget(section(tr("Needs attention")))
+        items = self._attention()
+        if not items:
+            col.addWidget(action_row(tr("Everything looks good"), True))
+        for text, target, tone in items[:6]:
+            b = small_button(tr("View"))
+            b.clicked.connect(lambda _=False, t=target: self._go(t))
+            col.addWidget(action_row(text, False, buttons=(b,), color=tone))
+        if len(items) > 6:
+            col.addWidget(ui.paragraph(tr("…and {n} more.").format(n=len(items) - 6)))
 
+        col.addSpacing(6)
+        col.addWidget(section(tr("Hardware & system")))
         facts = QGridLayout()
         facts.setSpacing(8)
-        for n, (icon, value) in enumerate(maze_status.system_facts()):
+        for n, (icon, value) in enumerate(s["facts"]):
             facts.addWidget(ui.icon_pill(icon, value), n // 2, n % 2)
         facts.setColumnStretch(0, 1)
         facts.setColumnStretch(1, 1)
@@ -295,117 +1049,311 @@ class ControlCenter(QWidget):
         col.addStretch(1)
         return page
 
+    def _page_maze(self) -> QWidget:
+        s = self._snap
+        page, col = self._scroll_page()
+        col.addWidget(ui.heading(tr("Maze components")))
+        col.addWidget(ui.paragraph(tr(
+            "Maze's own security and privacy tools: their state, version and a "
+            "shortcut to each.")))
+        col.addSpacing(2)
+        vers = s["versions"]
+        for name, pkg, unit, app, blurb in COMPONENTS:
+            have_app = bool(app and os.path.exists(app))
+            if pkg not in vers and not have_app:
+                continue
+            ver = vers.get(pkg, "")
+            buttons: list[QPushButton] = []
+            state = _NO_DOT
+            status = ""
+            if unit:
+                props = s["units"].get(unit, {})
+                if props.get("LoadState") == "loaded":
+                    state = maze_status._state_of(props)
+                    status = (tr("Running") if state is True else
+                              tr("Stopped") if state is False else tr("Unknown"))
+                    buttons += self._unit_buttons(name, unit, state)
+            if name == "Maze Secure Boot":
+                sb, chain = s["secure_boot"], s["sb_chain"]
+                state = sb
+                status = (tr("Enabled") if sb else tr("Disabled") if sb is False
+                          else tr("Not available"))
+                if chain is False:
+                    state, status = False, tr("Chain not signed")
+            if name == "Maze Snapshots":
+                sn = s["snapshots"]
+                state = sn["configured"] and sn["snap_pac"]
+                status = tr("Active") if state else tr("Not set up")
+            if have_app:
+                buttons.append(self._open_button(app))
+            title = f"{name}  {ver}" if ver else name
+            col.addWidget(action_row(title, state, status, tr(blurb), tuple(buttons)))
+        col.addStretch(1)
+        return page
+
     def _page_security(self) -> QWidget:
+        s = self._snap
         page, col = self._scroll_page()
         col.addWidget(ui.heading(tr("Security")))
         col.addWidget(ui.paragraph(tr(
-            "Live state of the Maze defensive services. To change a service, copy "
-            "its command and run it in a terminal."
-        )))
+            "Live state of the defensive services. Starting or stopping one asks "
+            "for your password where the system policy requires it.")))
         col.addSpacing(2)
-        units = []
-        for label, unit, state in maze_status.security_status():
-            col.addWidget(ui.status_row(label, state, on_text="Running",
-                                        off_text="Stopped"))
-            units.append(unit)
-        # Firmware Secure Boot state (read from the UEFI SecureBoot variable).
-        col.addWidget(ui.status_row("Secure Boot", maze_status.secure_boot_status(),
-                                    on_text="Enabled", off_text="Disabled",
-                                    unk_text="Not available"))
+        stopped: list[str] = []
+        for label, unit, state in s["security"]:
+            if state is False:
+                stopped.append(unit)
+            col.addWidget(action_row(
+                label, state,
+                tr("Running") if state is True else tr("Stopped") if state is False
+                else tr("Not available"),
+                buttons=self._unit_buttons(label, unit, state)))
+        sb = s["secure_boot"]
+        col.addWidget(action_row(
+            "Secure Boot", sb,
+            tr("Enabled") if sb else tr("Disabled") if sb is False else tr("Not available")))
+        if s["sb_chain"] is not None:
+            col.addWidget(action_row(tr("Secure Boot chain validly signed"),
+                                     s["sb_chain"],
+                                     tr("Pass") if s["sb_chain"] else tr("Fail")))
         col.addSpacing(6)
-        all_units = " ".join(units)
-        col.addWidget(ui.CommandRow("Start all security services",
-                                    f"sudo systemctl start {all_units}"))
-        col.addWidget(ui.CommandRow("Enable them at every boot",
-                                    f"sudo systemctl enable {all_units}"))
-        col.addWidget(ui.CommandRow("Open the firewall configuration",
-                                    "sudo firewall-config"))
+        if stopped:
+            b = small_button(tr("Start and enable all"), "primary")
+            b.clicked.connect(lambda: self._unit_action(["enable", "--now"], stopped))
+            col.addWidget(action_row(
+                tr("{n} service(s) stopped").format(n=len(stopped)),
+                detail=" ".join(stopped), buttons=(b,)))
+        if shutil.which("firewall-config"):
+            col.addWidget(action_row(tr("Firewall settings"),
+                                     detail=tr("Zones, ports and services of firewalld."),
+                                     buttons=(self._open_button("firewall-config"),)))
         col.addStretch(1)
         return page
 
     def _page_privacy(self) -> QWidget:
+        s = self._snap
         page, col = self._scroll_page()
         col.addWidget(ui.heading(tr("Privacy")))
         col.addWidget(ui.paragraph(tr(
             "Anonymity controls. MAC randomisation hides your hardware identity; "
-            "Tor routes traffic anonymously."
-        )))
+            "Tor routes traffic anonymously.")))
         col.addSpacing(2)
-        mac = maze_status.mac_randomization_enabled()
-        col.addWidget(ui.status_row("MAC randomisation", mac, on_text="Enabled",
-                                    off_text="Disabled"))
-        col.addWidget(ui.status_row("Tor service", maze_status.tor_status(),
-                                    on_text="Running", off_text="Stopped"))
+        mac = s["mac"]
+        detail = (tr("The network sees a randomised address.") if mac else
+                  tr("The network sees this device's real hardware address."))
+        if not mac and s["mac_config"]:
+            detail += " " + tr("NetworkManager is set to randomise; reconnect to apply.")
+        col.addWidget(action_row(tr("MAC randomisation"), mac,
+                                 tr("Enabled") if mac else tr("Disabled"), detail))
+
+        cl = s["cloak"]
+        cloak_unit = s["units"].get("maze-cloak.service", {})
+        if cl is not None or cloak_unit.get("LoadState") == "loaded":
+            running = maze_status._state_of(cloak_unit)
+            parts = []
+            if cl:
+                if cl.get("rotation"):
+                    parts.append(tr("Rotation: {v}").format(v=cl["rotation"]))
+                if cl.get("paused") and cl["paused"] not in ("no", "-", ""):
+                    parts.append(tr("Paused: {v}").format(v=cl["paused"]))
+            if running is True:
+                tb = small_button(tr("Turn off"), "danger")
+                tb.clicked.connect(lambda: self._unit_action(
+                    ["disable", "--now"], ["maze-cloak.service"],
+                    tr("Turn Maze Cloak off? Your real MAC address will be used "
+                       "again.")))
+            else:
+                tb = small_button(tr("Turn on"), "primary")
+                tb.clicked.connect(lambda: self._unit_action(
+                    ["enable", "--now"], ["maze-cloak.service"]))
+            btns = [tb]
+            if shutil.which("maze-cloak"):
+                btns.append(self._open_button("maze-cloak"))
+            col.addWidget(action_row(
+                "Maze Cloak", running,
+                tr("Running") if running else tr("Stopped"), " · ".join(parts),
+                tuple(btns)))
+
+        tor = s["tor"]
+        tor_btns = ()
+        if tor is False:
+            b = small_button(tr("Start"), "primary")
+            b.clicked.connect(lambda: self._unit_action(["start"], ["tor.service"]))
+            tor_btns = (b,)
+        col.addWidget(action_row(tr("Tor service"), tor,
+                                 tr("Running") if tor else tr("Stopped") if tor is False
+                                 else tr("Not available"), buttons=tor_btns))
+
+        ks = s["killswitch"]
+        if ks:
+            col.addSpacing(6)
+            col.addWidget(section(tr("Hardware kill switches")))
+            names = {"camera": tr("Camera"), "microphone": tr("Microphone"),
+                     "bluetooth": "Bluetooth", "wifi": "Wi-Fi", "usb": "USB"}
+            for dev, st in ks.items():
+                if st == "none":
+                    col.addWidget(action_row(names.get(dev, dev), None,
+                                             tr("Not present")))
+                else:
+                    # "on" = the device is allowed; "off" = cut by the switch.
+                    col.addWidget(action_row(
+                        names.get(dev, dev), st == "off",
+                        tr("Blocked") if st == "off" else tr("Allowed"),
+                        color=ui.OK_GREEN if st == "off" else ui.DIM))
+            if os.path.exists("/usr/local/bin/maze-hardware"):
+                col.addWidget(action_row(
+                    tr("Change kill switches"),
+                    detail=tr("Block or allow devices in Maze Hardware."),
+                    buttons=(self._open_button("/usr/local/bin/maze-hardware"),)))
+
         col.addSpacing(6)
-        # MAC randomization is handled exclusively by Maze Guard now (its
-        # privileged helper owns it), so the old maze-tools MAC controls were
-        # removed to avoid two randomisers fighting over the interface.
-        col.addWidget(ui.CommandRow("Start Tor", "sudo systemctl start tor"))
-        # BlackArch is an OPT-IN pentest repository — not installed by default
-        # (most users are not pentesters). This registers the repo only; tools are
-        # installed afterwards with `pacman -S <tool>` / `pacman -S blackarch`.
-        col.addWidget(ui.CommandRow("Enable BlackArch repository (pentest tools)",
-                                    "sudo maze-enable-blackarch"))
+        # BlackArch is an OPT-IN pentest repository — not installed by default.
+        # Adding a repository is a broad, lasting change: it stays a command.
+        self._command_row(col, "Enable BlackArch repository (pentest tools)",
+                          "sudo maze-enable-blackarch")
         col.addStretch(1)
         return page
 
     def _page_network(self) -> QWidget:
+        s = self._snap
         page, col = self._scroll_page()
         col.addWidget(ui.heading(tr("Network")))
         col.addWidget(ui.paragraph(tr(
             "Your connection and anonymity at a glance. Every check is local — "
-            "Maze never contacts an external service to gather this."
-        )))
+            "Maze never contacts an external service to gather this.")))
         col.addSpacing(2)
-        for label, value, good in maze_status.network_info():
+        for label, value, good in s["network"]:
             col.addWidget(ui.info_row(label, value, good))
         col.addSpacing(6)
-        col.addWidget(ui.CommandRow("Open Proton VPN",
-                                    "protonvpn-app"))
-        col.addWidget(ui.CommandRow("Browse anonymously with Tor",
-                                    "torbrowser-launcher"))
+        for app, label in (("mullvad-vpn", "Mullvad VPN"), ("protonvpn-app", "Proton VPN"),
+                           ("torbrowser-launcher", "Tor Browser")):
+            if shutil.which(app):
+                col.addWidget(action_row(label, buttons=(self._open_button(app),)))
+
         col.addSpacing(6)
-        col.addWidget(ui.paragraph(tr(
-            "SSH server is OFF by default (an installed desktop should not expose "
-            "one). Enable it only if you need to reach this machine remotely."
-        )))
-        col.addWidget(ui.CommandRow("Enable SSH server",
-                                    "sudo systemctl enable --now sshd"))
-        col.addWidget(ui.CommandRow("Disable SSH server",
-                                    "sudo systemctl disable --now sshd"))
+        col.addWidget(section(tr("Listening services")))
+        ports = s["ports"]
+        exposed = [p for p in ports if p["exposed"]]
+        local = [p for p in ports if not p["exposed"]]
+        if not ports:
+            col.addWidget(action_row(tr("Nothing is listening"), True))
+        for p in exposed[:12]:
+            who = p["process"] or tr("system service")
+            where = (tr("local network only ({addr})") if p["addr"].startswith("fe80")
+                     else tr("reachable from the network ({addr})")).format(addr=p["addr"])
+            col.addWidget(action_row(
+                f"{p['proto'].upper()} {p['port']} — {who}", False, "", where,
+                color=WARN_AMBER))
+        if len(exposed) > 12:
+            col.addWidget(ui.paragraph(tr("…and {n} more.").format(n=len(exposed) - 12)))
+        if local:
+            lb = small_button(tr("Show"))
+            lb.clicked.connect(lambda: self._dialog(
+                tr("Listening services"), "ss", ["-tulnp"]))
+            col.addWidget(action_row(
+                tr("{n} listening on this computer only").format(n=len(local)), True,
+                detail=", ".join(sorted({str(p["port"]) for p in local},
+                                        key=int)[:12]),
+                buttons=(lb,)))
+
+        col.addSpacing(6)
+        sshd = maze_status._state_of(s["units"].get("sshd.service"))
+        if sshd is not None:
+            col.addWidget(action_row(tr("SSH server"), not sshd,
+                                     tr("Running") if sshd else tr("Off")))
+            col.addWidget(ui.paragraph(tr(
+                "SSH server is OFF by default (an installed desktop should not expose "
+                "one). Enable it only if you need to reach this machine remotely.")))
+            # Exposing a login service is a deliberate act: a command to copy.
+            if sshd:
+                col.addWidget(ui.CommandRow("Disable SSH server",
+                                            "sudo systemctl disable --now sshd"))
+            else:
+                col.addWidget(ui.CommandRow("Enable SSH server",
+                                            "sudo systemctl enable --now sshd"))
         col.addStretch(1)
         return page
 
+    def _page_ai(self) -> QWidget:
+        s = self._snap
+        page, col = self._scroll_page()
+        col.addWidget(ui.heading(tr("Artificial Intelligence")))
+        col.addWidget(ui.paragraph(tr(
+            "Run large language models locally and offline with Ollama.")))
+        col.addSpacing(2)
+        ol = s["ollama"]
+        ol_btns = ()
+        if ol is False:
+            b = small_button(tr("Start"), "primary")
+            b.clicked.connect(lambda: self._unit_action(["start"], ["ollama.service"]))
+            ol_btns = (b,)
+        col.addWidget(action_row(tr("Ollama service"), ol,
+                                 tr("Running") if ol else tr("Stopped") if ol is False
+                                 else tr("Not available"), buttons=ol_btns))
+        if "maze-ai" in s["versions"] or os.path.exists("/usr/bin/maze-ai"):
+            col.addWidget(action_row(
+                f"Maze AI  {s['versions'].get('maze-ai', '')}".strip(),
+                True if ol else None, tr("Installed"),
+                tr("Maze's local assistant, powered by Ollama."),
+                (self._open_button("/usr/bin/maze-ai"),)))
+        models = s["models"]
+        if models:
+            col.addSpacing(4)
+            col.addWidget(section(tr("Installed models ({n})").format(n=len(models))))
+            for name in models:
+                col.addWidget(ui.status_row(name, True, on_text="Ready"))
+        elif models is not None:
+            col.addWidget(ui.paragraph(tr("No models installed yet.")))
+        col.addSpacing(6)
+        self._command_row(col, "Pull a model", "ollama pull llama3.2")
+        self._command_row(col, "Chat with a model", "ollama run llama3.2")
+        self._command_row(col, "Remove a model", "ollama rm <model>")
+        col.addStretch(1)
+        return page
+
+    def _fix_buttons(self, d: dict) -> tuple:
+        fix = d.get("fix") or {}
+        kind = fix.get("kind")
+        if kind == "units":
+            b = small_button(tr("Fix"), "primary")
+            units = list(fix["units"])
+            b.clicked.connect(lambda: self._unit_action(["enable", "--now"], units))
+            return (b,)
+        if kind == "open" and fix.get("app"):
+            name = APP_NAMES.get(os.path.basename(fix["app"]),
+                                 os.path.basename(fix["app"]))
+            return (self._open_button(fix["app"], tr("Open {app}").format(app=name)),)
+        if kind == "command":
+            return (self._copy_button(fix["command"]),)
+        return ()
+
     def _page_hardening(self) -> QWidget:
+        s = self._snap
         page, col = self._scroll_page()
         col.addWidget(ui.heading(tr("Hardening")))
         col.addWidget(ui.paragraph(tr(
             "How locked down this system is right now, scored across Maze's "
-            "core defences."
-        )))
+            "core defences.")))
         col.addSpacing(2)
-
-        checks, score = maze_status.hardening_report()
-        passed = sum(1 for _, ok in checks if ok)
-        tone = (ui.OK_GREEN if score >= 80 else
-                ("#e0a458" if score >= 50 else ui.BAD_RED))
+        checks = s["hardening"]
+        score = s["score"]
+        passed = sum(1 for d in checks if d["ok"])
         banner = QFrame()
         banner.setFixedHeight(72)
-        banner.setStyleSheet(
-            f"QFrame {{ background: {ui.PILL_BG}; border-radius: 14px; }}")
+        banner.setStyleSheet(f"QFrame {{ background: {ui.PILL_BG}; border-radius: 14px; }}")
         bl = QHBoxLayout(banner)
         bl.setContentsMargins(20, 14, 20, 14)
         bl.setSpacing(16)
-        big = QLabel(f"{score}%")
-        big.setStyleSheet(f"color: {tone}; background: transparent;")
+        big = ui.plain_label(f"{score}%")
+        big.setStyleSheet(f"color: {score_tone(score)}; background: transparent;")
         big.setFont(QFont("Sans Serif", 30, QFont.Bold))
         bl.addWidget(big)
         txtcol = QVBoxLayout()
         txtcol.setSpacing(2)
-        t1 = QLabel(tr("Security score"))
+        t1 = ui.plain_label(tr("Security score"))
         t1.setStyleSheet(f"color: {ui.TEXT}; background: transparent;")
         t1.setFont(QFont("Sans Serif", 12, QFont.Bold))
-        t2 = QLabel(tr("{passed} of {total} checks passed").format(
+        t2 = ui.plain_label(tr("{passed} of {total} checks passed").format(
             passed=passed, total=len(checks)))
         t2.setStyleSheet(f"color: {ui.DIM}; background: transparent;")
         t2.setFont(QFont("Sans Serif", 10))
@@ -414,83 +1362,243 @@ class ControlCenter(QWidget):
         bl.addLayout(txtcol)
         bl.addStretch(1)
         col.addWidget(banner)
-        col.addSpacing(6)
+        col.addSpacing(4)
 
-        cgrid = QGridLayout()
-        cgrid.setSpacing(8)
-        for n, (label, ok) in enumerate(checks):
-            cgrid.addWidget(
-                ui.status_row(label, ok, on_text="Pass", off_text="Fail"),
-                n // 2, n % 2)
-        cgrid.setColumnStretch(0, 1)
-        cgrid.setColumnStretch(1, 1)
-        col.addLayout(cgrid)
+        # Failed checks first, each with why it matters and how to fix it.
+        for d in sorted(checks, key=lambda x: x["ok"]):
+            col.addWidget(action_row(
+                d["label"], d["ok"], tr("Pass") if d["ok"] else tr("Fail"),
+                d["why"] if not d["ok"] else "",
+                () if d["ok"] else self._fix_buttons(d)))
         col.addStretch(1)
         return page
 
-    def _page_ai(self) -> QWidget:
+    def _page_system(self) -> QWidget:
+        s = self._snap
         page, col = self._scroll_page()
-        col.addWidget(ui.heading(tr("Artificial Intelligence")))
+        col.addWidget(ui.heading(tr("System health")))
         col.addWidget(ui.paragraph(tr(
-            "Run large language models locally and offline with Ollama."
-        )))
+            "Services, the journal, drives and battery — read without "
+            "administrator rights.")))
         col.addSpacing(2)
-        col.addWidget(ui.status_row("Ollama service", maze_status.ollama_status(),
-                                    on_text="Running", off_text="Stopped"))
-        models = maze_status.ollama_models()
-        if models:
-            lab = QLabel(tr("Installed models"))
-            lab.setStyleSheet(f"color: {ui.FAINT}; background: transparent;")
-            lab.setFont(QFont("Sans Serif", 9, QFont.Bold))
-            col.addWidget(lab)
-            for name in models[:5]:
-                col.addWidget(ui.status_row(name, True, on_text="Ready"))
+
+        failed = s["failed"]
+        if failed:
+            for u in failed:
+                b = small_button(tr("Details"))
+                unit = u.replace(" (user)", "")
+                user = u.endswith(" (user)")
+                b.clicked.connect(lambda _=False, unit=unit, user=user: self._dialog(
+                    unit, "systemctl",
+                    (["--user"] if user else []) + ["status", "--no-pager", "-l",
+                                                    "--", unit]))
+                col.addWidget(action_row(u, False, tr("Failed"), buttons=(b,)))
+        else:
+            col.addWidget(action_row(tr("No failed services"), True))
+
+        n, lines, hidden = s["boot_errors"]
+        hidden_note = tr("{n} known harmless messages hidden.").format(n=hidden) \
+            if hidden else ""
+
+        def show_errors() -> None:
+            dlg = OutputDialog(self, tr("Errors since boot"), None, [],
+                               text="\n".join(lines), note=hidden_note)
+            dlg.setAttribute(Qt.WA_DeleteOnClose)
+            dlg.show()
+        jb = small_button(tr("Show"))
+        jb.clicked.connect(show_errors)
+        scope = "" if s["journal_full"] else tr(
+            "Only your own session's messages are readable.")
+        sub = "  ".join(x for x in (scope, hidden_note) if x)
+        col.addWidget(action_row(
+            tr("Errors in this boot's journal"),
+            True if n == 0 else None, str(n), sub, (jb,) if n else ()))
+
+        if s["disks"]:
+            col.addSpacing(6)
+            col.addWidget(section(tr("Drives (SMART)")))
+            for d in s["disks"]:
+                bits = []
+                if d["temp_c"] is not None:
+                    bits.append(f"{d['temp_c']} °C")
+                if d["hours"]:
+                    bits.append(tr("{h} power-on hours").format(h=d["hours"]))
+                if d["detail"]:
+                    bits.append(d["detail"])
+                col.addWidget(action_row(
+                    d["model"], d["ok"],
+                    tr("Healthy") if d["ok"] else tr("Failing") if d["ok"] is False
+                    else tr("Unknown"), " · ".join(bits)))
+        if s["batteries"]:
+            col.addSpacing(6)
+            col.addWidget(section(tr("Battery")))
+            for b in s["batteries"]:
+                bits = []
+                if b["capacity"] is not None:
+                    bits.append(tr("Charge {p}%").format(p=b["capacity"]))
+                if b["cycles"]:
+                    bits.append(tr("{n} cycles").format(n=b["cycles"]))
+                if b["status"]:
+                    bits.append(tr(b["status"]))
+                h = b["health"]
+                col.addWidget(action_row(
+                    b["name"], None if h is None else h >= 70,
+                    tr("Health {p}%").format(p=h) if h is not None else tr("Unknown"),
+                    " · ".join(bits),
+                    color=None if h is None or h >= 80 or h < 70 else WARN_AMBER))
+
         col.addSpacing(6)
-        col.addWidget(ui.CommandRow("Pull a model", "ollama pull llama3"))
-        col.addWidget(ui.CommandRow("Chat with a model", "ollama run llama3"))
-        col.addWidget(ui.CommandRow("Remove a model", "ollama rm <model>"))
+        col.addWidget(section(tr("Diagnostics")))
+        if shutil.which("maze-doctor"):
+            b1 = small_button(tr("Run"))
+            b1.clicked.connect(lambda: self._dialog(
+                "maze-doctor", "maze-doctor", ["--no-color"]))
+            b2 = small_button(tr("Run as administrator"), "primary")
+            b2.clicked.connect(lambda: self._dialog(
+                "maze-doctor", "pkexec", [shutil.which("maze-doctor"), "--no-color"]))
+            col.addWidget(action_row(
+                "maze-doctor", detail=tr("Full read-only health check; prints the "
+                                         "command that fixes each finding."),
+                buttons=(b1, b2)))
+        if shutil.which("maze-audit"):
+            b3 = small_button(tr("Run as administrator"), "primary")
+            b3.clicked.connect(lambda: self._dialog(
+                "maze-audit", "pkexec", [shutil.which("maze-audit"), "--no-color"]))
+            col.addWidget(action_row(
+                "maze-audit", detail=tr("Checks the installed system against what "
+                                        "Maze should have set up. Read-only."),
+                buttons=(b3,)))
         col.addStretch(1)
         return page
 
     def _page_maintenance(self) -> QWidget:
+        s = self._snap
         page, col = self._scroll_page()
         col.addWidget(ui.heading(tr("Maintenance")))
         col.addWidget(ui.paragraph(tr(
-            "Keep Maze healthy and up to date. Copy a command and run it when ready."
-        )))
+            "Keep Maze healthy and up to date. Copy a command and run it when ready.")))
         col.addSpacing(2)
+
+        col.addWidget(section(tr("Updates")))
+        d = days_ago(s["last_upgrade"])
+        col.addWidget(action_row(
+            tr("Last full system update"),
+            None if d is None else d < UPDATE_STALE_DAYS, ago_text(s["last_upgrade"]),
+            color=None if d is None or d < UPDATE_STALE_DAYS else WARN_AMBER))
+        upd = self._updates
+        if not shutil.which("checkupdates"):
+            col.addWidget(action_row(
+                tr("Check for updates"), None, "",
+                tr("Needs the pacman-contrib package.")))
+        elif upd == "checking":
+            col.addWidget(action_row(tr("Checking for updates…"), None))
+        else:
+            cb = small_button(tr("Check now"))
+            cb.clicked.connect(self._check_updates)
+            if isinstance(upd, tuple):
+                n = upd[0]
+                btns = [cb]
+                if n:
+                    sb = small_button(tr("Show"))
+                    sb.clicked.connect(self._show_updates)
+                    btns.insert(0, sb)
+                col.addWidget(action_row(
+                    tr("{n} update(s) available").format(n=n) if n
+                    else tr("The system is up to date"), n == 0, "", "",
+                    tuple(btns), color=WARN_AMBER if n else None))
+            else:
+                detail = (tr("The check failed — are you online?") if upd == "failed"
+                          else tr("Asks the Maze mirrors; nothing else is sent."))
+                col.addWidget(action_row(tr("Check for updates"), detail=detail,
+                                         buttons=(cb,)))
         col.addWidget(ui.CommandRow("Update the whole system", "sudo pacman -Syu"))
-        col.addWidget(ui.CommandRow("Update firmware", "fwupdmgr update"))
-        col.addWidget(ui.CommandRow("Antivirus scan of your home folder",
-                                    "clamscan -r --bell -i ~"))
-        col.addWidget(ui.CommandRow("Rootkit check", "sudo rkhunter --check"))
-        col.addWidget(ui.CommandRow("Security audit", "sudo lynis audit system"))
-        col.addWidget(ui.CommandRow("Clean old package cache", "sudo paccache -rk2"))
+        self._command_row(col, "Update firmware", "fwupdmgr update")
+
+        sn = s["snapshots"]
+        if sn["installed"]:
+            col.addSpacing(6)
+            col.addWidget(section(tr("Snapshots")))
+            active = sn["configured"] and sn["snap_pac"]
+            col.addWidget(action_row(
+                tr("Automatic snapshots before updates"), active,
+                tr("Active") if active else tr("Not set up"),
+                tr("Last snapshot activity: {when}").format(
+                    when=ago_text(sn["last_activity"]))))
+            if sn["configured"]:
+                tk = small_button(tr("Take snapshot now"), "primary")
+                tk.clicked.connect(self._take_snapshot)
+                ls = small_button(tr("List"))
+                ls.clicked.connect(lambda: self._dialog(
+                    tr("Snapshots"), "pkexec",
+                    ["/usr/bin/snapper", "-c", "root", "list"]))
+                col.addWidget(action_row(
+                    tr("Manual snapshot"),
+                    detail=tr("Asks for the administrator password."),
+                    buttons=(ls, tk)))
+
+        col.addSpacing(6)
+        col.addWidget(section(tr("Scans and cleanup")))
+        self._command_row(col, "Antivirus scan of your home folder",
+                          "clamscan -r --bell -i ~")
+        self._command_row(col, "Rootkit check", "sudo rkhunter --check")
+        self._command_row(col, "Security audit", "sudo lynis audit system")
+        self._command_row(col, "Clean old package cache", "sudo paccache -rk2")
+
+        col.addSpacing(6)
+        col.addWidget(section(tr("Background monitoring")))
+        bg = bool(self._settings.get("background"))
+        b1 = small_button(tr("Turn off") if bg else tr("Turn on"),
+                          "ghost" if bg else "primary")
+        b1.clicked.connect(self._toggle_background)
+        tray_ok = QSystemTrayIcon.isSystemTrayAvailable()
+        col.addWidget(action_row(
+            tr("Watch in the background"), True if bg else None,
+            tr("On") if bg else tr("Off"),
+            tr("Keeps a tray icon and alerts you when a security service stops, a "
+               "service fails or DNS leaks past the VPN.") if tray_ok else
+            tr("No system tray is available in this session."),
+            (b1,) if tray_ok else ()))
+        auto = bool(self._settings.get("autostart"))
+        b2 = small_button(tr("Turn off") if auto else tr("Turn on"),
+                          "ghost" if auto else "primary")
+        b2.clicked.connect(self._toggle_autostart)
+        if tray_ok:
+            col.addWidget(action_row(tr("Start at login"), True if auto else None,
+                                     tr("On") if auto else tr("Off"),
+                                     tr("Starts hidden in the tray."), (b2,)))
         col.addStretch(1)
         return page
 
     # -- footer ---------------------------------------------------------------
     def _build_footer(self) -> QHBoxLayout:
         f = QHBoxLayout()
-        hint = QLabel(tr(
-            "Actions are shown as commands — copy and run them in a terminal."))
+        hint = ui.plain_label(tr(
+            "Buttons ask for your password when needed; risky changes are commands "
+            "to copy."))
         hint.setStyleSheet(f"color: {ui.FAINT}; background: transparent;")
         hint.setFont(QFont("Sans Serif", 9))
-        f.addWidget(hint)
-        f.addStretch(1)
+        # Wraps instead of running under the buttons in longer languages.
+        hint.setWordWrap(True)
+        hint.setMinimumWidth(0)
+        f.addWidget(hint, 1)
+        f.addSpacing(16)
 
-        refresh = QPushButton(f"⟳  {tr('Refresh')}")
-        refresh.setCursor(Qt.PointingHandCursor)
-        refresh.setFixedHeight(42)
-        refresh.setStyleSheet(
+        self._refresh_btn = QPushButton(f"⟳  {tr('Refresh')}")
+        self._refresh_btn.setCursor(Qt.PointingHandCursor)
+        self._refresh_btn.setFixedHeight(42)
+        self._refresh_btn.setStyleSheet(
             f"""
             QPushButton {{ color: {ui.TEXT}; background: rgba(255,255,255,0.08);
                            border: none; border-radius: 12px; padding: 0 22px;
                            font-size: 12px; }}
             QPushButton:hover {{ background: rgba(255,255,255,0.16); }}
+            QPushButton:disabled {{ color: {ui.FAINT}; }}
             """
         )
-        refresh.clicked.connect(self._build_pages)
+        self._refresh_btn.clicked.connect(self.refresh)
+        if self._collecting:
+            self._refresh_btn.setEnabled(False)
+            self._refresh_btn.setText(f"⟳  {tr('Refreshing…')}")
 
         close = QPushButton(tr("Close"))
         close.setCursor(Qt.PointingHandCursor)
@@ -504,7 +1612,7 @@ class ControlCenter(QWidget):
             """
         )
         close.clicked.connect(self.close)
-        f.addWidget(refresh)
+        f.addWidget(self._refresh_btn)
         f.addSpacing(10)
         f.addWidget(close)
         return f
@@ -516,13 +1624,19 @@ class ControlCenter(QWidget):
         geo.moveCenter(screen.center())
         self.move(geo.topLeft())
         self.show()
-        # Limited to the rounded shape: a whole-window blur showed as a square
-        # behind the transparent corners.
         ui.enable_kde_blur(int(self.winId()), ui.blur_region(
-            WIN_W, WIN_H, self.devicePixelRatioF()))
+            self.width(), self.height(), self.devicePixelRatioF()))
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        # With background monitoring on, closing hides to the tray.
+        if self._tray is not None and not self._quitting:
+            event.ignore()
+            self.hide()
+            return
+        super().closeEvent(event)
 
     def mousePressEvent(self, event) -> None:  # noqa: N802
-        if event.button() == Qt.LeftButton and event.position().y() < 70:
+        if event.button() == Qt.LeftButton and event.position().y() < 60:
             self._drag_offset = event.globalPosition().toPoint() - self.pos()
 
     def mouseMoveEvent(self, event) -> None:  # noqa: N802
@@ -536,19 +1650,79 @@ class ControlCenter(QWidget):
         if event.key() == Qt.Key_Escape:
             self.close()
             return
+        if event.key() == Qt.Key_F5:
+            self.refresh()
+            return
         super().keyPressEvent(event)
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+# Single instance
+# ─────────────────────────────────────────────────────────────────────────────
+def _socket_path() -> str | None:
+    """Per-user socket in XDG_RUNTIME_DIR (0700, owned by the user). Without
+    one, single-instance is skipped rather than falling back to /tmp, where
+    another local user could squat on the name."""
+    rt = os.environ.get("XDG_RUNTIME_DIR")
+    if not rt or not os.path.isdir(rt):
+        return None
+    try:
+        st = os.stat(rt)
+        if st.st_uid != os.getuid() or st.st_mode & 0o077:
+            return None
+    except OSError:
+        return None
+    return os.path.join(rt, f"{APP_ID}.sock")
+
+
+def _hand_over(path: str, message: bytes) -> bool:
+    sock = QLocalSocket()
+    sock.connectToServer(path)
+    if not sock.waitForConnected(400):
+        return False
+    sock.write(message)
+    sock.flush()
+    sock.waitForBytesWritten(400)
+    sock.disconnectFromServer()
+    return True
+
+
 def main() -> int:
+    tray_start = "--tray" in sys.argv[1:]
     app = QApplication(sys.argv)
     app.setApplicationName("Maze Control Center")
     # Associate the window with its .desktop entry so the taskbar/dock shows the
-    # Maze logo instead of the generic XWayland icon. Qt uses the desktop file
-    # name for the X11 WM_CLASS, which StartupWMClass in the .desktop matches.
-    app.setDesktopFileName("maze-control-center")
+    # Maze logo instead of the generic XWayland icon.
+    app.setDesktopFileName(APP_ID)
     app.setWindowIcon(ui.logo_icon())
-    win = ControlCenter()
-    win.show_centered()
+
+    path = _socket_path()
+    if path and _hand_over(path, b"tray" if tray_start else b"show"):
+        return 0  # an instance is already running; it raises its window
+    server = None
+    if path:
+        QLocalServer.removeServer(path)
+        server = QLocalServer()
+        server.setSocketOptions(QLocalServer.UserAccessOption)
+        if not server.listen(path):
+            server = None
+
+    win = ControlCenter(start_hidden=tray_start)
+
+    if server is not None:
+        def on_conn() -> None:
+            conn = server.nextPendingConnection()
+            if conn is None:
+                return
+            conn.waitForReadyRead(400)
+            msg = bytes(conn.readAll()).strip()
+            conn.disconnectFromServer()
+            if msg == b"show":
+                win.bring_to_front()
+        server.newConnection.connect(on_conn)
+
+    if not (tray_start and win._tray is not None):
+        win.show_centered()
     return app.exec()
 
 

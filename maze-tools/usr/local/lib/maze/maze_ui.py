@@ -10,11 +10,11 @@ black / faint-white language. Apps add /usr/local/lib/maze to sys.path and
 from __future__ import annotations
 
 import ctypes
+import html
 import os
 
 import maze_i18n
 from maze_i18n import tr
-
 from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QTimer
 from PySide6.QtGui import (
     QColor,
@@ -38,6 +38,7 @@ from PySide6.QtWidgets import (
     QGraphicsScene,
     QHBoxLayout,
     QLabel,
+    QMenu,
     QProgressBar,
     QPushButton,
     QVBoxLayout,
@@ -241,59 +242,116 @@ def icon_pill(names: str | tuple[str, ...], text: str) -> QWidget:
     lay.setContentsMargins(11, 5, 13, 5)
     lay.setSpacing(8)
     lay.addWidget(icon_label(names, 16))
-    lab = QLabel(text)
+    lab = plain_label(text)
     lab.setStyleSheet(f"color: {DIM}; background: transparent;")
     lab.setFont(QFont("Sans Serif", 9))
     lay.addWidget(lab)
     return pill
 
 
+def plain_label(text: str = "") -> QLabel:
+    """A QLabel that never interprets its text as HTML.
+
+    QLabel's default Qt::AutoText renders anything that looks like markup, and
+    several labels show values from outside: a Wi-Fi network name is chosen by
+    whoever runs the access point, model and interface names by other
+    programs. As plain text an SSID such as `<b style=color:green>VPN OK</b>`
+    shows up literally instead of as a fake status line.
+    """
+    lab = QLabel()
+    lab.setTextFormat(Qt.PlainText)
+    lab.setText(text)
+    return lab
+
+
 def heading(text: str, size: int = 20) -> QLabel:
-    lab = QLabel(text)
+    lab = plain_label(text)
     lab.setStyleSheet(f"color: {TEXT}; background: transparent;")
     lab.setFont(QFont("Sans Serif", size, QFont.Bold))
     return lab
 
 
 def paragraph(text: str) -> QLabel:
-    lab = QLabel(text)
+    lab = plain_label(text)
     lab.setWordWrap(True)
     lab.setStyleSheet(f"color: {DIM}; background: transparent;")
     lab.setFont(QFont("Sans Serif", 10))
     return lab
 
 
-def language_toggle(on_change) -> QWidget:
-    """A compact EN | TR segmented switch; calls on_change(code) when changed.
+def apply_language_direction() -> None:
+    """Right-to-left layout for Arabic and Persian, left-to-right otherwise."""
+    app = QApplication.instance()
+    if app is not None:
+        want = Qt.RightToLeft if maze_i18n.is_rtl() else Qt.LeftToRight
+        if app.layoutDirection() != want:
+            app.setLayoutDirection(want)
 
-    The active language is highlighted. Selecting the already-active language
-    does nothing (no needless rebuild)."""
+
+_MENU_CSS = f"""
+    QMenu {{ background: {PANEL_BLACK}; color: {TEXT}; border: 1px solid
+             rgba(255,255,255,0.14); border-radius: 10px; padding: 6px; }}
+    QMenu::item {{ padding: 6px 26px 6px 14px; border-radius: 6px; }}
+    QMenu::item:selected {{ background: rgba(255,255,255,0.12); }}
+    QMenu::item:disabled {{ color: {FAINT}; font-size: 8pt; font-weight: bold;
+                           padding: 8px 14px 2px 14px; }}
+    QMenu::indicator {{ width: 0; }}
+"""
+
+
+def language_toggle(on_change) -> QWidget:
+    """The language picker: a pill showing the active language that opens a
+    menu of every Maze language, grouped by script like the website.
+
+    "System default" comes first and follows the system's language. Calls
+    on_change(choice) — a code or "system" — after switching the layout
+    direction (RTL for Arabic and Persian). Re-picking the current choice does
+    nothing. The name is kept
+    from the old EN | TR switch so every app keeps working unchanged."""
+    apply_language_direction()
     cur = maze_i18n.current_language()
-    box = QFrame()
-    box.setStyleSheet("QFrame { background: transparent; }")
-    lay = QHBoxLayout(box)
-    lay.setContentsMargins(0, 0, 0, 0)
-    lay.setSpacing(4)
-    for code, label in (("en", "EN"), ("tr", "TR")):
-        btn = QPushButton(label)
-        btn.setCursor(Qt.PointingHandCursor)
-        btn.setFixedHeight(26)
-        btn.setCheckable(True)
-        btn.setChecked(code == cur)
-        active = code == cur
-        btn.setStyleSheet(
-            f"QPushButton {{ color: {'#0a0a0c' if active else DIM};"
-            f" background: {ACCENT if active else PILL_BG}; border: none;"
-            " border-radius: 7px; padding: 0 11px; font-size: 9pt;"
-            f" font-weight: {'bold' if active else 'normal'}; }}"
-            f"QPushButton:hover {{ color: {TEXT if not active else '#0a0a0c'};"
-            " background: " + (ACCENT_HOVER if active else PILL_BG_HOVER) + "; }}"
-        )
-        btn.clicked.connect(
-            lambda _checked=False, c=code: (
-                None if c == maze_i18n.current_language() else on_change(c)))
-        lay.addWidget(btn)
-    return box
+    btn = QPushButton(f"{maze_i18n.native_name(cur)}   ▾")
+    btn.setCursor(Qt.PointingHandCursor)
+    btn.setFixedHeight(30)
+    btn.setToolTip(tr("Language"))
+    pm = themed_pixmap(("preferences-desktop-locale", "globe"), 14)
+    if not pm.isNull():
+        btn.setIcon(QIcon(pm))
+        btn.setIconSize(QSize(14, 14))
+    btn.setStyleSheet(
+        f"QPushButton {{ color: {TEXT}; background: {PILL_BG}; border: none;"
+        " border-radius: 8px; padding: 0 12px; font-size: 9pt; text-align: left; }"
+        f"QPushButton:hover {{ background: {PILL_BG_HOVER}; }}"
+        "QPushButton::menu-indicator { width: 0; }"
+    )
+    menu = QMenu(btn)
+    menu.setStyleSheet(_MENU_CSS)
+    setting = maze_i18n.language_setting()
+
+    def choose(c: str) -> None:
+        if c == maze_i18n.language_setting():
+            return
+        maze_i18n.set_language(c)
+        apply_language_direction()
+        on_change(c)
+
+    system = menu.addAction(("✓  " if setting == maze_i18n.SYSTEM else "     ")
+                            + tr("System default"))
+    system.triggered.connect(lambda _checked=False: choose(maze_i18n.SYSTEM))
+    menu.addSeparator()
+    group = None
+    for code, native, english, script in maze_i18n.LANGUAGES:
+        if script != group:
+            if group is not None:
+                menu.addSeparator()
+            head = menu.addAction(script.upper())
+            head.setEnabled(False)
+            group = script
+        label = native if native == english else f"{native}  ·  {english}"
+        act = menu.addAction(("✓  " if code == setting else "     ") + label)
+        act.triggered.connect(lambda _checked=False, c=code: choose(c))
+    btn.setMenu(menu)
+    return btn
 
 
 class Glass(QFrame):
@@ -362,13 +420,13 @@ def status_row(label: str, state: bool | None, on_text: str = "Active",
     dot.setStyleSheet(f"color: {color}; background: transparent;")
     dot.setFont(QFont("Sans Serif", 12))
     lay.addWidget(dot)
-    name = QLabel(tr(label))
+    name = plain_label(tr(label))
     name.setStyleSheet(f"color: {TEXT}; background: transparent;")
     name.setFont(QFont("Sans Serif", 11))
     lay.addWidget(name)
     lay.addStretch(1)
     txt = on_text if state is True else (off_text if state is False else unk_text)
-    val = QLabel(tr(txt))
+    val = plain_label(tr(txt))
     val.setStyleSheet(f"color: {color}; background: transparent;")
     val.setFont(QFont("Sans Serif", 10, QFont.Bold))
     lay.addWidget(val)
@@ -388,12 +446,12 @@ def info_row(label: str, value: str, good: bool | None = None) -> QWidget:
             f"color: {OK_GREEN if good else BAD_RED}; background: transparent;")
         dot.setFont(QFont("Sans Serif", 12))
         lay.addWidget(dot)
-    name = QLabel(label)
+    name = plain_label(label)
     name.setStyleSheet(f"color: {TEXT}; background: transparent;")
     name.setFont(QFont("Sans Serif", 11))
     lay.addWidget(name)
     lay.addStretch(1)
-    val = QLabel(value)
+    val = plain_label(value)
     val.setStyleSheet(f"color: {DIM}; background: transparent;")
     val.setFont(QFont("Sans Serif", 10))
     lay.addWidget(val)
@@ -417,7 +475,7 @@ class Meter(QFrame):
         top = QHBoxLayout()
         top.setSpacing(7)
         top.addWidget(icon_label(icon, 15))
-        name = QLabel(label)
+        name = plain_label(label)
         name.setStyleSheet(f"color: {DIM}; background: transparent;")
         name.setFont(QFont("Sans Serif", 9, QFont.Bold))
         top.addWidget(name)
@@ -434,7 +492,7 @@ class Meter(QFrame):
         self._bar.setFixedHeight(6)
         lay.addWidget(self._bar)
 
-        self._detail = QLabel("")
+        self._detail = plain_label("")
         self._detail.setStyleSheet(f"color: {FAINT}; background: transparent;")
         self._detail.setFont(QFont("Sans Serif", 8))
         lay.addWidget(self._detail)
@@ -467,10 +525,10 @@ class CommandRow(QFrame):
 
         col = QVBoxLayout()
         col.setSpacing(1)
-        name = QLabel(tr(label))
+        name = plain_label(tr(label))
         name.setStyleSheet(f"color: {TEXT}; background: transparent;")
         name.setFont(QFont("Sans Serif", 10, QFont.Bold))
-        cmd = QLabel(command)
+        cmd = plain_label(command)
         cmd.setStyleSheet(f"color: {FAINT}; background: transparent;")
         cmd.setFont(QFont(MONO, 9))
         cmd.setTextInteractionFlags(Qt.TextSelectableByMouse)
@@ -525,7 +583,7 @@ def font(size: float, weight: QFont.Weight = QFont.Normal,
 
 def label(text: str, size: float, color: str,
           weight: QFont.Weight = QFont.Normal, spacing: float = 0.0) -> QLabel:
-    lab = QLabel(text)
+    lab = plain_label(text)
     lab.setFont(font(size, weight, spacing))
     lab.setStyleSheet(f"color: {color}; background: transparent;")
     return lab
@@ -761,8 +819,9 @@ class Chip(QLabel):
 
     def set(self, text: str, color: QColor, dot: bool = True) -> None:
         c = color
-        body = (f"<span style='color:{c.name()}'>●</span>&nbsp;&nbsp;{text}"
-                if dot else text)
+        safe = html.escape(text)
+        body = (f"<span style='color:{c.name()}'>●</span>&nbsp;&nbsp;{safe}"
+                if dot else safe)
         self.setText(body)
         self.setStyleSheet(
             f"QLabel {{ color: {c.lighter(125).name() if dot else c.name()};"

@@ -14,8 +14,8 @@
 # package a drop-in replacement for the files currently in airootfs.
 
 pkgname=maze-tools
-pkgver=2.2.3
-pkgrel=1
+pkgver=2.3.0
+pkgrel=7
 pkgdesc="Maze Linux in-house utility suite (mazelinux, welcome, control center, kernel switcher, guard, sentinel, panic, MAC/GPU helpers, system doctor, maze-audit, maze-exercise, maze-selftest)"
 arch=('any')
 url="https://mazelinux.com.tr"
@@ -28,6 +28,7 @@ depends=(
   'networkmanager'
   'util-linux'
   'iproute2'
+  'pacman-contrib'  # checkupdates: Control Center's "Check for updates"
   'maze-branding'   # supplies the shared /usr/share/pixmaps/maze-*-logo.png used by the GUI apps and .desktop icons
 )
 optdepends=(
@@ -35,6 +36,11 @@ optdepends=(
   'ollama: local-AI status in mazelinux / maze-welcome'
   'nvidia-utils: NVIDIA driver management and GPU telemetry (maze-gpu-driver)'
   'audit: Maze Sentinel audit watches (maze-sentinel)'
+  'udisks2: drive SMART health in the Control Center'
+  'snapper: snapshot status and "Take snapshot now" in the Control Center'
+  'rkhunter: rootkit check command in the Control Center'
+  'lynis: security audit command in the Control Center'
+  'fwupd: firmware update command in the Control Center'
 )
 provides=('mazelinux')
 backup=(
