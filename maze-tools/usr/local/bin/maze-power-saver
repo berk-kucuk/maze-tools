@@ -37,6 +37,18 @@
 # ============================================================================
 
 set -Eeu
+
+# "Signed with this machine's key?" — the strict test from maze-secureboot
+# (sbcheck.sh): `sbverify --cert` alone also accepts images signed by any
+# foreign key that ships an intermediate CA. Falls back to sbverify where
+# maze-secureboot is older or absent.
+maze_sig_ok() { # cert image
+    if [ -r /usr/lib/maze-secureboot/sbcheck.sh ]; then
+        ( . /usr/lib/maze-secureboot/sbcheck.sh; maze_signed_by "$2" "$1" )
+    else
+        sbverify --cert "$1" "$2" >/dev/null 2>&1
+    fi
+}
 # pipefail is deliberately NOT set: the verify_* helpers can return 1 from a
 # pipeline and we want that counted as "verification failed" rather than having
 # it abort the script. -e is still wanted for the genuinely fatal checks.
@@ -351,7 +363,7 @@ verify_signature() {
         VERIFY_FAIL=$((VERIFY_FAIL+1))
         return 1
     fi
-    if sbverify --cert "$crt" "$efi" >/dev/null 2>&1; then
+    if maze_sig_ok "$crt" "$efi"; then
         ok "  VERIFIED: ${desc:-signature of $efi is valid}"
         VERIFY_PASS=$((VERIFY_PASS+1))
         return 0
@@ -1392,7 +1404,7 @@ else
                 if [[ "$UKI_HAS_ASPM" == true ]]; then
                     ok "  The current UKI already carries ASPM"
                     if [[ -n "$SIGN_CRT" ]] && command -v sbverify >/dev/null 2>&1 && \
-                       sbverify --cert "$SIGN_CRT" "$UKI_CURRENT" >/dev/null 2>&1; then
+                       maze_sig_ok "$SIGN_CRT" "$UKI_CURRENT"; then
                         ok "  The current UKI signature is valid - SKIPPING the rebuild"
                         UKI_SKIP=true
                         VERIFY_PASS=$((VERIFY_PASS+1))
@@ -1404,18 +1416,20 @@ else
                 fi
 
                 if [[ "$UKI_SKIP" == true ]]; then
-                    # Is the shim's second stage current too?
+                    # Is the shim's second stage current too? (the boot menu
+                    # under maze-secureboot >= 3.0, the kernel image before)
                     GRUB="$ESP/EFI/BOOT/grubx64.efi"
+                    [[ -s "$ESP/EFI/maze/grubx64.efi" && ! -e "$GRUB.maze-kver" ]] && GRUB="$ESP/EFI/maze/grubx64.efi"
                     if [[ -f "$GRUB" ]] && [[ -n "$SIGN_CRT" ]] && \
                        command -v sbverify >/dev/null 2>&1; then
-                        if sbverify --cert "$SIGN_CRT" "$GRUB" >/dev/null 2>&1; then
-                            ok "  grubx64.efi signature is valid"
+                        if maze_sig_ok "$SIGN_CRT" "$GRUB"; then
+                            ok "  ${GRUB#"$ESP"/} signature is valid"
                             VERIFY_PASS=$((VERIFY_PASS+1))
                         else
-                            warn "  grubx64.efi signature is invalid - re-signing"
+                            warn "  ${GRUB#"$ESP"/} signature is invalid - re-signing"
                             if command -v maze-sb-sign >/dev/null 2>&1; then
                                 maze-sb-sign --force-bootloader >/dev/null 2>&1 && \
-                                    ok "  maze-sb-sign: grubx64.efi re-signed"
+                                    ok "  maze-sb-sign: ${GRUB#"$ESP"/} re-signed"
                             fi
                         fi
                     fi
@@ -1487,7 +1501,7 @@ else
                                  [[ "$HAS_SBSIGN" == true ]] && [[ "$HAS_SBVERIFY" == true ]]; then
                                 log "  Signing (sbsign): UKI + grubx64.efi"
                                 if [[ -n "$UKI_NEW" ]]; then
-                                    if ! sbverify --cert "$SIGN_CRT" "$UKI_NEW" >/dev/null 2>&1; then
+                                    if ! maze_sig_ok "$SIGN_CRT" "$UKI_NEW"; then
                                         if sbsign --key "$SIGN_KEY" --cert "$SIGN_CRT" \
                                                   --output "$UKI_NEW.maze-signed" "$UKI_NEW" 2>/dev/null; then
                                             mv -f "$UKI_NEW.maze-signed" "$UKI_NEW"
@@ -1503,8 +1517,12 @@ else
                                     verify_signature "$UKI_NEW" "$SIGN_CRT" "UKI signature" || true
                                 fi
                                 GRUB="$ESP/EFI/BOOT/grubx64.efi"
-                                if [[ -f "$GRUB" ]]; then
-                                    if ! sbverify --cert "$SIGN_CRT" "$GRUB" >/dev/null 2>&1; then
+                                if [[ -s "$ESP/EFI/maze/grubx64.efi" && ! -e "$GRUB.maze-kver" ]]; then
+                                    # Boot menu (maze-secureboot >= 3.0): it lists
+                                    # the UKI signed above; nothing else to copy.
+                                    ok "  boot menu picks up the new UKI"
+                                elif [[ -f "$GRUB" ]]; then
+                                    if ! maze_sig_ok "$SIGN_CRT" "$GRUB"; then
                                         if sbsign --key "$SIGN_KEY" --cert "$SIGN_CRT" \
                                                   --output "$GRUB.new-sign" "$UKI_NEW" 2>/dev/null; then
                                             mv -f "$GRUB.new-sign" "$GRUB"

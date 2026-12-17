@@ -87,7 +87,8 @@ find_esp() {
 # only accept a kernel that the signer will also be able to find.
 find_uki() {
     local f u
-    for f in "$ESP"/EFI/Linux/*"$1".efi; do
+    # <token>-<kver>.efi, or with the boot-counting suffix (<kver>+3.efi).
+    for f in "$ESP"/EFI/Linux/*"$1".efi "$ESP"/EFI/Linux/*"$1"+*.efi; do
         [ -f "$f" ] && { printf '%s\n' "$f"; return 0; }
     done
     command -v objcopy >/dev/null 2>&1 || return 1
@@ -100,9 +101,13 @@ find_uki() {
     return 1
 }
 
-# The kernel version grubx64.efi holds right now, per maze-sb-sign's marker.
+# The kernel version the next start boots, per maze-sb-sign's marker: the boot
+# menu's default (maze-secureboot >= 3.0) or what grubx64.efi holds (before).
 grub_kver() {
-    tr -d '[:space:]' 2>/dev/null < "$ESP/EFI/BOOT/grubx64.efi.maze-kver" || true
+    local k
+    k="$(tr -d '[:space:]' 2>/dev/null < "$ESP/EFI/maze/default-kernel" || true)"
+    [ -n "$k" ] || k="$(tr -d '[:space:]' 2>/dev/null < "$ESP/EFI/BOOT/grubx64.efi.maze-kver" || true)"
+    printf '%s\n' "$k"
 }
 
 KEYDIR=/var/lib/maze-secureboot
@@ -258,16 +263,16 @@ case "$cmd" in
         ;;
 
     set-default)
-        # Maze does NOT boot through a systemd-boot menu: the chain is
-        # firmware -> shim (\EFI\BOOT\BOOTX64.EFI) -> grubx64.efi, and grubx64.efi
-        # IS the (MOK-signed) Unified Kernel Image of the default kernel, chosen
-        # by maze-sb-sign from /etc/maze/kernel-default. So choosing a default is:
-        # check the kernel can actually boot, write the pin, have maze-sb-sign
-        # install it, and verify that it did — restoring the old pin if not.
+        # maze-sb-sign turns /etc/maze/kernel-default into what the next start
+        # boots: the boot menu's default (maze-secureboot >= 3.0, every kernel
+        # is in the menu) or, on the pre-3.0 chain, the one image grubx64.efi.
+        # So choosing a default is: check the kernel can actually boot, write
+        # the pin, have maze-sb-sign apply it, and verify that it did —
+        # restoring the old pin if not.
         kver="$(kver_for "$pkg")" || die "'$pkg' is not installed."
         echo ">> Selecting '${pkg}' (${kver}) as the default boot kernel"
-        [ -d "$ESP/EFI/BOOT" ] || \
-            die "shim directory $ESP/EFI/BOOT not found — unexpected boot layout, aborting to stay safe."
+        [ -d "$ESP/EFI/maze" ] || [ -d "$ESP/EFI/BOOT" ] || \
+            die "no Maze boot chain under $ESP/EFI (maze or BOOT) — unexpected boot layout, aborting to stay safe."
         uki="$(find_uki "$kver")" || \
             die "no boot image for '$pkg' under $ESP/EFI/Linux. Rebuild it with: sudo kernel-install add $kver /usr/lib/modules/$kver/vmlinuz"
         echo ">> Boot image: $uki"

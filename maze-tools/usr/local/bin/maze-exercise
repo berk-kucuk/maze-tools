@@ -33,6 +33,18 @@
 # Exit code: 0 = every exercised path behaved, 1 = something did not.
 
 set -u
+
+# "Signed with this machine's key?" — the strict test from maze-secureboot
+# (sbcheck.sh): `sbverify --cert` alone also accepts images signed by any
+# foreign key that ships an intermediate CA. Falls back to sbverify where
+# maze-secureboot is older or absent.
+maze_sig_ok() { # cert image
+    if [ -r /usr/lib/maze-secureboot/sbcheck.sh ]; then
+        ( . /usr/lib/maze-secureboot/sbcheck.sh; maze_signed_by "$2" "$1" )
+    else
+        sbverify --cert "$1" "$2" >/dev/null 2>&1
+    fi
+}
 SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 AUDIT="${SCRIPT_DIR}/maze-audit"; [[ -x "${AUDIT}" ]] || AUDIT="$(command -v maze-audit 2>/dev/null || true)"
 YES=0; SUSPEND=0; KERNEL=1; AUDIT_RUN=1; LYNIS=0; COLOR=1
@@ -85,7 +97,32 @@ ESP="$(bootctl --print-esp-path 2>/dev/null || true)"
 [[ -z "${ESP}" || ! -d "${ESP}/EFI" ]] && { for c in /boot /efi; do [[ -d "$c/EFI" ]] && ESP="$c"; done; }
 [[ -n "${ESP}" ]] || { echo "no ESP found" >&2; exit 2; }
 KEYDIR=/var/lib/maze-secureboot; CRT="${KEYDIR}/MOK.crt"
-GRUB="${ESP}/EFI/BOOT/grubx64.efi"; RGRUB="${ESP}/EFI/maze-recovery/grubx64.efi"
+# The image that holds the kernel the next start boots: that kernel's UKI under
+# the boot menu of maze-secureboot >= 3.0 (\EFI\maze, default in
+# EFI/maze/default-kernel), EFI/BOOT/grubx64.efi on the pre-3.0 chain (the one
+# with a grubx64.efi.maze-kver marker).
+maze_boot_image() {
+    local e="$1" k f
+    if [[ -r "$e/EFI/BOOT/grubx64.efi.maze-kver" || ! -s "$e/EFI/maze/grubx64.efi" ]]; then
+        [[ -f "$e/EFI/BOOT/grubx64.efi" ]] && { printf '%s\n' "$e/EFI/BOOT/grubx64.efi"; return 0; }
+        return 1
+    fi
+    k="$(tr -d '[:space:]' < "$e/EFI/maze/default-kernel" 2>/dev/null)"
+    [[ -n "$k" ]] || return 1
+    for f in "$e"/EFI/Linux/*-"$k".efi "$e"/EFI/Linux/*-"$k"+*.efi; do
+        [[ -f "$f" ]] && { printf '%s\n' "$f"; return 0; }
+    done
+    return 1
+}
+# The kernel version the next start boots (both layouts).
+maze_boot_kver() {
+    local k
+    k="$(tr -d '[:space:]' < "$1/EFI/maze/default-kernel" 2>/dev/null)"
+    [[ -n "$k" ]] || k="$(tr -d '[:space:]' < "$1/EFI/BOOT/grubx64.efi.maze-kver" 2>/dev/null)"
+    [[ -n "$k" ]] && printf '%s\n' "$k"
+}
+GRUB="$(maze_boot_image "${ESP}" || echo "${ESP}/EFI/BOOT/grubx64.efi")"; RGRUB="${ESP}/EFI/maze-recovery/grubx64.efi"
+MENU=0; [[ -s "${ESP}/EFI/maze/grubx64.efi" && ! -e "${ESP}/EFI/BOOT/grubx64.efi.maze-kver" ]] && MENU=1
 MID="$(cat /etc/machine-id)"
 RUNNING="$(uname -r)"
 
@@ -152,25 +189,29 @@ if confirm "Reinstall linux-lts ${LTS_KVER} now?"; then
         _m_lts_after="$(stat -c %Y "${_uki_lts}")"
         [[ "${_m_lts_after}" -gt "${_m_lts_before}" ]] && pass "LTS UKI rebuilt ($(date -d @"${_m_lts_after}" +%T), $(du -h "${_uki_lts}" | cut -f1))" || fail "LTS UKI was NOT rebuilt (mtime unchanged)"
         [[ "$(uname_of "${_uki_lts}")" == "${LTS_KVER}" ]] && pass "LTS UKI .uname = ${LTS_KVER}" || fail "LTS UKI .uname is $(uname_of "${_uki_lts}")"
-        sbverify --cert "${CRT}" "${_uki_lts}" >/dev/null 2>&1 && pass "LTS UKI signed with the machine MOK" || fail "LTS UKI NOT signed with the machine MOK"
+        maze_sig_ok "${CRT}" "${_uki_lts}" && pass "LTS UKI signed with the machine MOK" || fail "LTS UKI NOT signed with the machine MOK"
         _tmp="$(mktemp -d)"; objcopy -O binary --only-section=.initrd "${_uki_lts}" "${_tmp}/i.img" 2>/dev/null
         _l="$(lsinitcpio "${_tmp}/i.img" 2>/dev/null)"; rm -rf "${_tmp}"
         if grep -q 'cryptdevice=' /proc/cmdline; then grep -q 'hooks/encrypt' <<<"${_l}" && pass "LTS initrd has hooks/encrypt" || fail "LTS initrd LACKS hooks/encrypt — this image could not unlock the disk"; else info "root not LUKS — encrypt hook not required"; fi
         grep -qE "modules/${LTS_KVER}/.*wl\.ko" <<<"${_l}" && info "wl.ko is inside the LTS initrd (autodetect saw it loaded?)" || pass "wl.ko not in the LTS initrd"
     else fail "LTS UKI missing after reinstall: ${_uki_lts}"; fi
-    if [[ -f "${RGRUB}" ]]; then
+    if [[ "${MENU}" -eq 1 ]]; then
+        pass "boot menu layout: the LTS kernel is chosen from the menu, no separate recovery image"
+    elif [[ -f "${RGRUB}" ]]; then
         _m_rec_after="$(stat -c %Y "${RGRUB}")"
         [[ "${_m_rec_after}" -ge "${_m_lts_before}" ]] && pass "recovery image refreshed ($(date -d @"${_m_rec_after}" +%T))" || warn "recovery image mtime not updated"
         [[ "$(uname_of "${RGRUB}")" == "${LTS_KVER}" ]] && pass "recovery image carries ${LTS_KVER}" || fail "recovery image carries $(uname_of "${RGRUB}")"
-        sbverify --cert "${CRT}" "${RGRUB}" >/dev/null 2>&1 && pass "recovery image signed" || fail "recovery image NOT signed"
+        maze_sig_ok "${CRT}" "${RGRUB}" && pass "recovery image signed" || fail "recovery image NOT signed"
         cmp -s "${ESP}/EFI/maze-recovery/BOOTX64.EFI" "${KEYDIR}/shimx64.efi" && pass "recovery shim intact (last known good)" || warn "recovery shim differs from the last known good shim"
     else fail "recovery image missing after reinstall"; fi
+    GRUB="$(maze_boot_image "${ESP}" || echo "${GRUB}")"
     _sha_grub_after="$(sha256sum "${GRUB}" | cut -c1-16)"
     [[ "$(uname_of "${GRUB}")" == "${RUNNING}" ]] && pass "primary image still carries the running kernel ${RUNNING}" || fail "PRIMARY IMAGE CHANGED KERNEL to $(uname_of "${GRUB}")"
-    sbverify --cert "${CRT}" "${GRUB}" >/dev/null 2>&1 && pass "primary image still verifies" || fail "primary image no longer verifies — DO NOT REBOOT; run: maze-sb-sign ${ESP} --force-bootloader"
+    maze_sig_ok "${CRT}" "${GRUB}" && pass "primary image still verifies" || fail "primary image no longer verifies — DO NOT REBOOT; run: maze-sb-sign ${ESP} --force-bootloader"
     [[ "${_sha_grub_before}" == "${_sha_grub_after}" ]] && info "primary image bytes unchanged" || info "primary image re-signed (bytes changed, kernel same) — expected from zz-maze-secureboot"
-    { cmp -s "${ESP}/EFI/BOOT/BOOTX64.EFI" "${KEYDIR}/shimx64.efi" || cmp -s "${ESP}/EFI/BOOT/BOOTX64.EFI" /usr/share/shim-signed/shimx64.efi; } && pass "primary shim intact (last known good or packaged)" || fail "primary shim was replaced!"
-    efibootmgr 2>/dev/null | grep -q 'Maze Linux (recovery kernel)' && pass "recovery NVRAM entry present" || warn "recovery NVRAM entry missing"
+    _pshim="${ESP}/EFI/BOOT/BOOTX64.EFI"; [[ "${MENU}" -eq 1 ]] && _pshim="${ESP}/EFI/maze/shimx64.efi"
+    { cmp -s "${_pshim}" "${KEYDIR}/shimx64.efi" || cmp -s "${_pshim}" /usr/share/shim-signed/shimx64.efi; } && pass "primary shim intact (last known good or packaged)" || fail "primary shim was replaced!"
+    [[ "${MENU}" -eq 1 ]] || { efibootmgr 2>/dev/null | grep -q 'Maze Linux (recovery kernel)' && pass "recovery NVRAM entry present" || warn "recovery NVRAM entry missing"; }
     _nm="$(efibootmgr -v 2>/dev/null | grep -cE '^Boot[0-9A-F]{4}\*? +Maze Linux[[:space:]]+HD\(')"; [[ "${_nm}" -eq 1 ]] && pass "exactly one 'Maze Linux' NVRAM entry" || warn "${_nm} 'Maze Linux' NVRAM entries"
     has dkms && { dkms status 2>/dev/null | grep "${LTS_KVER}" | grep -q installed && pass "DKMS modules installed for ${LTS_KVER}" || warn "DKMS status for ${LTS_KVER}: $(dkms status 2>/dev/null | grep "${LTS_KVER}" | tr '\n' ' ')"; }
     [[ -e /var/lib/maze/boot-unsafe ]] && fail "boot-unsafe flag raised by zzz-maze-boot-verify:" && head -5 /var/lib/maze/boot-unsafe | sed 's/^/         | /' || pass "no boot-unsafe flag after the transaction"

@@ -95,7 +95,12 @@ if [ "$IS_ROOT" = 1 ]; then
     [ -n "${ESP:-}" ] && [ -d "$ESP" ] || { for c in /efi /boot; do [ -d "$c/EFI" ] && ESP="$c" && break; done; }
     if [ -n "${ESP:-}" ]; then
         G="$ESP/EFI/BOOT/grubx64.efi"
-        if [ -s "$G.maze-prev" ]; then
+        if [ -s "$ESP/EFI/maze/grubx64.efi" ] && [ ! -e "$G.maze-kver" ]; then
+            # maze-secureboot >= 3.0: every installed kernel is in the boot
+            # menu, and the previous version of an updated kernel is kept.
+            ok "Boot menu lists every installed kernel (press Space at start)"
+            detail "a kernel that fails to start 3 times in a row is skipped by itself"
+        elif [ -s "$G.maze-prev" ]; then
             pk=""; [ -r "$G.maze-prev.kver" ] && pk="$(tr -d '[:space:]' < "$G.maze-prev.kver")"
             ok "Rollback image present${pk:+ (kernel $pk)}"
             detail "restore with: cp -f $G.maze-prev $G"

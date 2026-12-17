@@ -306,12 +306,14 @@ if need maze-secureboot 1.2.0-16; then
         warn "could not find the ESP (bootctl --print-esp-path, /efi, /boot)"
     else
         g="${esp}/EFI/BOOT/grubx64.efi"
-        if [[ -r "${g}.maze-kver" ]]; then
-            k="$(tr -d '[:space:]' < "${g}.maze-kver")"
+        [[ -s "${esp}/EFI/maze/grubx64.efi" && ! -e "${g}.maze-kver" ]] && g="${esp}/EFI/maze/grubx64.efi"
+        k="$(tr -d '[:space:]' < "${esp}/EFI/maze/default-kernel" 2>/dev/null)"
+        [[ -n "${k}" ]] || k="$(tr -d '[:space:]' < "${g}.maze-kver" 2>/dev/null)"
+        if [[ -n "${k}" ]]; then
             if [[ -f "/usr/lib/modules/${k}/vmlinuz" ]]; then pass "the kernel that boots (${k}) is installed"
             else fail "the ESP boots kernel ${k}, which is not installed" "fix: sudo maze-sb-sign"; fi
         else
-            info "no ${g}.maze-kver (Secure Boot chain not in use on this machine?)"
+            info "no boot kernel marker on the ESP (Secure Boot chain not in use on this machine?)"
         fi
         if [[ -e "${g}.maze-prev" ]]; then
             pk="$(tr -d '[:space:]' < "${g}.maze-prev.kver" 2>/dev/null)"
@@ -327,8 +329,8 @@ if need maze-secureboot 1.2.0-16; then
         crt="/var/lib/maze-secureboot/MOK.crt"
         if has sbverify && [[ -r "${crt}" ]]; then
             if [[ -r "${g}" ]]; then
-                if sbverify --cert "${crt}" "${g}" >/dev/null 2>&1; then pass "grubx64.efi carries a valid Maze signature"
-                else fail "grubx64.efi is NOT signed with the Maze key" "fix: sudo maze-sb-sign"; fi
+                if sbverify --cert "${crt}" "${g}" >/dev/null 2>&1; then pass "${g#"${esp}"/} carries a valid Maze signature"
+                else fail "${g#"${esp}"/} is NOT signed with the Maze key" "fix: sudo maze-sb-sign"; fi
             fi
         fi
     fi
@@ -345,8 +347,9 @@ fi
 section "6. maze-snapshots — rollback checks the kernel that will boot"
 if need maze-snapshots 1.1.0-5; then
     file_has "${P}/usr/bin/maze-rollback" "boot_kver()" "maze-rollback checks the ESP's kernel, not just the running one"
-    if [[ -z "${PKGROOT}" && "${IS_ROOT}" -eq 1 ]] && esp="$(find_esp)" && [[ -r "${esp}/EFI/BOOT/grubx64.efi.maze-kver" ]]; then
-        k="$(tr -d '[:space:]' < "${esp}/EFI/BOOT/grubx64.efi.maze-kver")"
+    if [[ -z "${PKGROOT}" && "${IS_ROOT}" -eq 1 ]] && esp="$(find_esp)" \
+       && k="$(cat "${esp}/EFI/maze/default-kernel" "${esp}/EFI/BOOT/grubx64.efi.maze-kver" 2>/dev/null | head -n 1 | tr -d '[:space:]')" \
+       && [[ -n "${k}" ]]; then
         if [[ "${k}" == "$(uname -r)" ]]; then info "boot kernel = running kernel (${k})"
         else info "a newer kernel waits for a reboot: boots ${k}, running $(uname -r) — rollback now checks ${k} (this is the fix)"; fi
     fi

@@ -156,8 +156,9 @@ def installed_kvers() -> dict[str, str]:
 def default_pkgbase() -> tuple[str | None, bool]:
     """(pkgbase of the default boot kernel, True if pinned by the user).
 
-    Maze boots shim → grubx64.efi (the default kernel's signed UKI); the ESP is
-    root-only, so this unprivileged process cannot inspect grubx64.efi directly.
+    Maze boots shim → the boot menu's default kernel (or, before
+    maze-secureboot 3.0, grubx64.efi); the ESP is root-only, so this
+    unprivileged process cannot look at the boot image directly.
     It mirrors maze-sb-sign's own rule instead: the pkgbase in the
     world-readable marker the helper writes on 'Set as default', if that kernel
     is still installed, otherwise the newest installed kernel.

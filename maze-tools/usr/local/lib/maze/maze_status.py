@@ -270,6 +270,15 @@ def secure_boot_chain_signed() -> bool | None:
     if not esp:
         return None
     boot_dir = os.path.join(esp, "EFI", "BOOT")
+    # maze-secureboot >= 3.0: shim starts the signed boot menu in \EFI\maze.
+    maze_menu = os.path.join(esp, "EFI", "maze", "grubx64.efi")
+    if os.access(os.path.join(esp, "EFI", "maze"), os.R_OK | os.X_OK) \
+            and os.path.exists(maze_menu) \
+            and not os.path.exists(os.path.join(boot_dir, "grubx64.efi.maze-kver")):
+        r = _run(["sbverify", "--cert", str(keydir / "MOK.crt"), maze_menu])
+        if r is None:
+            return None
+        return r.returncode == 0
     # The ESP is usually mounted root-only (fmask/dmask=0077). Unreadable is
     # "cannot tell", not "unsigned": reporting False here put a FAILED boot
     # chain in every unprivileged view (Welcome, Control Center, mazelinux).

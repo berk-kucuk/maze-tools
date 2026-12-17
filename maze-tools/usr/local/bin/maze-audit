@@ -45,6 +45,18 @@
 
 set -u
 
+# "Signed with this machine's key?" — the strict test from maze-secureboot
+# (sbcheck.sh): `sbverify --cert` alone also accepts images signed by any
+# foreign key that ships an intermediate CA. Falls back to sbverify where
+# maze-secureboot is older or absent.
+maze_sig_ok() { # cert image
+    if [ -r /usr/lib/maze-secureboot/sbcheck.sh ]; then
+        ( . /usr/lib/maze-secureboot/sbcheck.sh; maze_signed_by "$2" "$1" )
+    else
+        sbverify --cert "$1" "$2" >/dev/null 2>&1
+    fi
+}
+
 # ---------------------------------------------------------------- options ---
 SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 # Source tree: only when this really is a checkout (…/Maze-Linux-Source/maze-tools/maze-tools/usr/local/bin
@@ -193,7 +205,31 @@ if grep -q 'cryptdevice=' <<<"${CMDLINE}"; then
 else
     ROOT_IS_LUKS=0; info "no cryptdevice= — root is not LUKS"
 fi
-# The cmdline sealed in the image shim actually boots (grubx64.efi, a UKI).
+# The image that holds the kernel the next start boots: that kernel's UKI under
+# the boot menu of maze-secureboot >= 3.0 (\EFI\maze, default in
+# EFI/maze/default-kernel), EFI/BOOT/grubx64.efi on the pre-3.0 chain (the one
+# with a grubx64.efi.maze-kver marker).
+maze_boot_image() {
+    local e="$1" k f
+    if [[ -r "$e/EFI/BOOT/grubx64.efi.maze-kver" || ! -s "$e/EFI/maze/grubx64.efi" ]]; then
+        [[ -f "$e/EFI/BOOT/grubx64.efi" ]] && { printf '%s\n' "$e/EFI/BOOT/grubx64.efi"; return 0; }
+        return 1
+    fi
+    k="$(tr -d '[:space:]' < "$e/EFI/maze/default-kernel" 2>/dev/null)"
+    [[ -n "$k" ]] || return 1
+    for f in "$e"/EFI/Linux/*-"$k".efi "$e"/EFI/Linux/*-"$k"+*.efi; do
+        [[ -f "$f" ]] && { printf '%s\n' "$f"; return 0; }
+    done
+    return 1
+}
+# The kernel version the next start boots (both layouts).
+maze_boot_kver() {
+    local k
+    k="$(tr -d '[:space:]' < "$1/EFI/maze/default-kernel" 2>/dev/null)"
+    [[ -n "$k" ]] || k="$(tr -d '[:space:]' < "$1/EFI/BOOT/grubx64.efi.maze-kver" 2>/dev/null)"
+    [[ -n "$k" ]] && printf '%s\n' "$k"
+}
+# The cmdline sealed in the image that boots (the default kernel's UKI).
 # It tells "the UKI is stale" apart from "the UKI is already rebuilt and only a
 # reboot is pending" — right after maze-gpu-driver or any cmdline change, the
 # running cmdline differs from /etc/kernel/cmdline in BOTH cases, and only the
@@ -203,9 +239,11 @@ _UKI_CMD=""
 if has objcopy; then
     _esp_c="$(bootctl --print-esp-path 2>/dev/null || true)"
     for _e in "${_esp_c}" /efi /boot /boot/efi; do
-        [[ -n "${_e}" && -r "${_e}/EFI/BOOT/grubx64.efi" ]] || continue
+        [[ -n "${_e}" ]] || continue
+        _bi="$(maze_boot_image "${_e}" || true)"
+        [[ -n "${_bi}" && -r "${_bi}" ]] || continue
         _t="$(mktemp)"
-        objcopy -O binary --only-section=.cmdline "${_e}/EFI/BOOT/grubx64.efi" "${_t}" 2>/dev/null \
+        objcopy -O binary --only-section=.cmdline "${_bi}" "${_t}" 2>/dev/null \
             && _UKI_CMD="$(tr -d '\0' < "${_t}")"
         rm -f "${_t}"
         break
@@ -321,7 +359,7 @@ if has plymouth-set-default-theme; then
 fi
 
 # ======================================================== 4. boot chain =====
-section "4. Boot chain on the ESP (shim -> grubx64.efi UKI -> kernel)"
+section "4. Boot chain on the ESP (shim -> boot menu / UKI -> kernel)"
 ESP="$(bootctl --print-esp-path 2>/dev/null || true)"
 if [[ -z "${ESP}" || ! -d "${ESP}/EFI" ]]; then
     ESP=""; for c in /boot /efi /boot/efi; do [[ -d "$c/EFI" ]] && { ESP="$c"; break; }; done
@@ -334,9 +372,24 @@ else
     _eo="$(findmnt -no OPTIONS "${ESP}" 2>/dev/null)"
     if grep -q 'umask=0077' <<<"${_eo}" || { grep -q 'fmask=0077' <<<"${_eo}" && grep -q 'dmask=0077' <<<"${_eo}"; }; then pass "ESP mounted umask=0077 (fmask/dmask 0077)"; else warn "ESP not mounted with umask=0077 (mount.conf/fstab.conf expect it)"; fi
     _shim="${ESP}/EFI/BOOT/BOOTX64.EFI"; _grub="${ESP}/EFI/BOOT/grubx64.efi"; _mm="${ESP}/EFI/BOOT/mmx64.efi"
-    must_exist "${_shim}" "shim must be the removable-path loader"
+    _menu=0
+    if [[ -s "${ESP}/EFI/maze/grubx64.efi" && ! -e "${_grub}.maze-kver" ]]; then
+        # maze-secureboot >= 3.0: shim -> systemd-boot (EFI/maze) -> every UKI.
+        _menu=1
+        _shim="${ESP}/EFI/maze/shimx64.efi"; _mm="${ESP}/EFI/maze/mmx64.efi"
+        _grub="$(maze_boot_image "${ESP}" || echo "${ESP}/EFI/Linux/(default kernel)")"
+        must_exist "${ESP}/EFI/maze/grubx64.efi" "the signed boot menu shim starts"
+        if has sbverify && [[ -f "${KEYDIR}/MOK.crt" ]]; then
+            maze_sig_ok "${KEYDIR}/MOK.crt" "${ESP}/EFI/maze/grubx64.efi" && pass "boot menu (systemd-boot) verifies against the machine MOK" || fail "boot menu does NOT verify against ${KEYDIR}/MOK.crt" "sudo maze-sb-sign --force-bootloader"
+        fi
+        [[ -s /etc/kernel/tries ]] && pass "boot counting on ($(tr -d '[:space:]' < /etc/kernel/tries) tries per new kernel)" || warn "boot counting off (/etc/kernel/tries missing)"
+        systemctl is-enabled --quiet maze-boot-good.service 2>/dev/null && pass "maze-boot-good.service enabled (a start counts once multi-user is up)" || warn "maze-boot-good.service not enabled" "sudo systemctl enable maze-boot-good.service"
+        for u in "${ESP}"/EFI/Linux/*+0-*.efi; do [[ -f "$u" ]] && warn "$(basename "$u") failed every try — the menu skips it" "sudo maze-sb-sign --retry-kernels"; done
+        for d in /usr/lib/modules/.maze-kept/*/; do [[ -d "$d" ]] && info "kept previous kernel: $(basename "$d")"; done
+    fi
+    must_exist "${_shim}" "shim must be the loader the firmware starts"
     must_exist "${_mm}" "MokManager is needed for enrollment"
-    must_exist "${_grub}" "the signed UKI shim chainloads"
+    must_exist "${_grub}" "the signed UKI of the default kernel"
     must_exist "${ESP}/MOK.cer" "certificate for MokManager enrollment"
     if [[ -f /usr/share/shim-signed/shimx64.efi && -f "${_shim}" ]]; then
         # maze-secureboot >= 2.1.0 puts a new packaged shim on trial first; until it
@@ -345,23 +398,29 @@ else
             pass "BOOTX64.EFI is byte-identical to the packaged shim ($(pacman -Q shim-signed 2>/dev/null))"
             [[ -f "${KEYDIR}/shim-pending" ]] && info "that shim is on trial (becomes the default after one Secure Boot boot)"
         elif [[ -f "${KEYDIR}/shimx64.efi" ]] && cmp -s "${KEYDIR}/shimx64.efi" "${_shim}"; then
+            # maze-secureboot >= 2.3.0 tries a new shim ONCE from EFI/maze-trial
+            # (BootNext); EFI/BOOT keeps the last known good meanwhile.
+            if [[ -f "${KEYDIR}/shim-pending" ]] && [[ "$(awk '{print $3}' "${KEYDIR}/shim-pending" 2>/dev/null)" == once ]]; then
+                info "BOOTX64.EFI is the last known good shim; the packaged one is tried once on the next start (EFI/maze-trial)"
+            else
             [[ -s "${KEYDIR}/shim-rejected" ]] && warn "BOOTX64.EFI is the last known good shim: the packaged one failed its trial boot" "sudo maze-sb-sign --retry-shim" \
                 || info "BOOTX64.EFI is the last known good shim; the packaged one was not accepted (see: sudo maze-sb-sign)"
+            fi
         else
             warn "BOOTX64.EFI is neither the packaged nor the last known good shim (bootctl overwrote it?)" "sudo maze-sb-sign --force-bootloader"
         fi
     fi
     if [[ -f "${_grub}" ]] && has sbverify && has objcopy; then
         if [[ -f "${KEYDIR}/MOK.crt" ]]; then
-            sbverify --cert "${KEYDIR}/MOK.crt" "${_grub}" >/dev/null 2>&1 && pass "grubx64.efi verifies against the machine MOK" || fail "grubx64.efi does NOT verify against ${KEYDIR}/MOK.crt" "sudo maze-sb-sign ${ESP} --force-bootloader"
+            maze_sig_ok "${KEYDIR}/MOK.crt" "${_grub}" && pass "boot image verifies against the machine MOK" || fail "boot image does NOT verify against ${KEYDIR}/MOK.crt" "sudo maze-sb-sign ${ESP} --force-bootloader"
         else
             fail "${KEYDIR}/MOK.crt missing — no per-machine key was generated"
         fi
         _gk="$(objcopy -O binary --only-section=.uname "${_grub}" /dev/stdout 2>/dev/null | tr -d '\0[:space:]')"
         _gc="$(objcopy -O binary --only-section=.cmdline "${_grub}" /dev/stdout 2>/dev/null | tr -d '\0' | sed 's/ *$//')"
-        info "grubx64.efi .uname = ${_gk:-?}"
-        [[ "${_gk}" == "$(uname -r)" ]] && pass "running kernel == grubx64.efi kernel" || warn "running $(uname -r) but grubx64.efi carries ${_gk:-?} (reboot pending, or a different image was booted)"
-        [[ -d "/usr/lib/modules/${_gk}" ]] && pass "grubx64.efi kernel has modules on disk" || fail "grubx64.efi kernel ${_gk} has NO modules on disk — would not boot"
+        info "boot image .uname = ${_gk:-?}"
+        [[ "${_gk}" == "$(uname -r)" ]] && pass "running kernel == boot image kernel" || warn "running $(uname -r) but the boot image carries ${_gk:-?} (reboot pending, or a different image was booted)"
+        [[ -d "/usr/lib/modules/${_gk}" ]] && pass "boot image kernel has modules on disk" || fail "boot image kernel ${_gk} has NO modules on disk — would not boot"
         _pin=""; [[ -r /etc/maze/kernel-default ]] && _pin="$(tr -d '[:space:]' < /etc/maze/kernel-default)"
         [[ -n "${_pin}" ]] && info "kernel pinned via /etc/maze/kernel-default: ${_pin}"
         # Peek inside the sealed initrd for the hooks that matter.
@@ -374,7 +433,7 @@ else
             _ic="$(lsinitcpio -a "${_tmp}/initrd.img" 2>/dev/null | grep -iE 'Compressed with|compress' | head -1)"; [[ -n "${_ic}" ]] && info "initrd: ${_ic}"
             info "UKI cmdline: ${_gc:-?}"
         else
-            warn "could not extract/inspect the .initrd section of grubx64.efi"
+            warn "could not extract/inspect the .initrd section of the boot image"
         fi
         rm -rf "${_tmp}"
     fi
@@ -384,9 +443,10 @@ else
         [[ -f "${d}vmlinuz" ]] || continue
         kv="$(basename "$d")"; pb="$(cat "${d}pkgbase" 2>/dev/null || echo '?')"
         uki="${ESP}/EFI/Linux/${MID}-${kv}.efi"
+        [[ -f "${uki}" ]] || for uki in "${ESP}/EFI/Linux/${MID}-${kv}"+*.efi; do break; done
         if [[ -f "${uki}" ]]; then
             if has sbverify && [[ -f "${KEYDIR}/MOK.crt" ]]; then
-                sbverify --cert "${KEYDIR}/MOK.crt" "${uki}" >/dev/null 2>&1 && pass "UKI for ${kv} (${pb}) present and MOK-signed" || warn "UKI for ${kv} (${pb}) present but unsigned/other key"
+                maze_sig_ok "${KEYDIR}/MOK.crt" "${uki}" && pass "UKI for ${kv} (${pb}) present and MOK-signed" || warn "UKI for ${kv} (${pb}) present but unsigned/other key"
             else pass "UKI for ${kv} (${pb}) present"; fi
         else
             fail "no UKI on the ESP for installed kernel ${kv} (${pb})" "sudo kernel-install add ${kv} /usr/lib/modules/${kv}/vmlinuz"
@@ -402,22 +462,26 @@ else
     for u in "${ESP}"/EFI/Linux/*.efi; do
         [[ -f "$u" ]] || continue
         kv="$(objcopy -O binary --only-section=.uname "$u" /dev/stdout 2>/dev/null | tr -d '\0[:space:]')"
+        # A previous kernel maze-keep-kernel kept on purpose is not stale.
+        [[ -n "${kv}" && -d "/usr/lib/modules/.maze-kept/${kv}" ]] && continue
         [[ -n "${kv}" && ! -d "/usr/lib/modules/${kv}" ]] && warn "stale UKI $(basename "$u") for uninstalled kernel ${kv} (maze-sb-sign normally prunes these)"
     done
     # Recovery kernel
-    if [[ -f "${ESP}/EFI/maze-recovery/grubx64.efi" ]]; then
+    if [[ "${_menu}" -eq 1 ]]; then
+        pass "every installed kernel is in the boot menu (no separate recovery image needed)"
+    elif [[ -f "${ESP}/EFI/maze-recovery/grubx64.efi" ]]; then
         _rk="$(objcopy -O binary --only-section=.uname "${ESP}/EFI/maze-recovery/grubx64.efi" /dev/stdout 2>/dev/null | tr -d '\0[:space:]')"
         pass "recovery image present (kernel ${_rk:-?})"
         [[ -f "${ESP}/EFI/maze-recovery/BOOTX64.EFI" ]] && pass "recovery shim present" || warn "recovery dir has no BOOTX64.EFI shim"
         [[ -d "/usr/lib/modules/${_rk}" ]] && pass "recovery kernel is installed" || fail "recovery image points at uninstalled kernel ${_rk}"
-        [[ -f "${KEYDIR}/MOK.crt" ]] && { sbverify --cert "${KEYDIR}/MOK.crt" "${ESP}/EFI/maze-recovery/grubx64.efi" >/dev/null 2>&1 && pass "recovery image MOK-signed" || fail "recovery image not signed with the machine MOK"; }
+        [[ -f "${KEYDIR}/MOK.crt" ]] && { maze_sig_ok "${KEYDIR}/MOK.crt" "${ESP}/EFI/maze-recovery/grubx64.efi" && pass "recovery image MOK-signed" || fail "recovery image not signed with the machine MOK"; }
         [[ "${_rk}" != "${_gk:-}" ]] && pass "recovery kernel differs from the primary image" || warn "recovery image is the SAME kernel as the primary — no real fallback"
     else
         warn "no recovery image under ${ESP}/EFI/maze-recovery (maze-secureboot >=1.2.0-8 creates it when linux-lts is installed)"
     fi
     [[ -f "${_grub}.maze-prev" ]] && info "rollback copy grubx64.efi.maze-prev present (kver: $(cat "${_grub}.maze-prev.kver" 2>/dev/null || echo '?'))"
     # systemd-boot leftovers from Calamares' bootctl install
-    [[ -f "${ESP}/EFI/systemd/systemd-bootx64.efi" ]] && info "systemd-boot binary present at EFI/systemd (Calamares bootctl install) — unused by the shim chain"
+    [[ "${_menu}" -eq 0 && -f "${ESP}/EFI/systemd/systemd-bootx64.efi" ]] && info "systemd-boot binary present at EFI/systemd (Calamares bootctl install) — unused by the shim chain"
     [[ -d "${ESP}/loader/entries" ]] && { n=$(ls "${ESP}/loader/entries" 2>/dev/null | wc -l); [[ "$n" -gt 0 ]] && warn "${n} BLS entries under loader/entries — layout=uki should produce none" || pass "no BLS entries (layout=uki)"; }
     _lc="${ESP}/loader/loader.conf"
     if [[ -f "${_lc}" ]]; then
@@ -647,7 +711,7 @@ for p in linux-chan-ai sentinai; do
     pkg_installed "$p" && info "$p is installed — optional (can send data to Google Gemini); installs made with maze-installer < 2.0.0-22 got it by default. Remove if unwanted: sudo pacman -Rns $p"
 done
 # curated AUR set from deploy-to-target.sh
-for p in paru onlyoffice-bin joplin-bin; do
+for p in paru onlyoffice-bin; do
     pkg_installed "$p" && pass "AUR app $(pacman -Q "$p")" || warn "curated AUR app $p not installed (install-time AUR build failed? run maze-aur-setup)"
 done
 pkg_installed paru-bin && warn "paru-bin installed alongside/instead of source-built paru (breaks after libalpm soname bumps)"
@@ -1090,9 +1154,10 @@ show "journalctl -q --no-pager -u maze-sb-resign.service -u maze-boot-check.serv
 # ============================================================ 15. deep ======
 if [[ "${DEEP}" -eq 1 ]]; then
 section "15. Deep: what is sealed inside the boot image"
-if [[ -n "${ESP:-}" && -f "${ESP}/EFI/BOOT/grubx64.efi" ]] && has lsinitcpio; then
+_dimg="$(maze_boot_image "${ESP:-/nonexistent}" 2>/dev/null || true)"
+if [[ -n "${_dimg}" && -f "${_dimg}" ]] && has lsinitcpio; then
     _tmp="$(mktemp -d)"
-    if objcopy -O binary --only-section=.initrd "${ESP}/EFI/BOOT/grubx64.efi" "${_tmp}/initrd.img" 2>/dev/null && [[ -s "${_tmp}/initrd.img" ]]; then
+    if objcopy -O binary --only-section=.initrd "${_dimg}" "${_tmp}/initrd.img" 2>/dev/null && [[ -s "${_tmp}/initrd.img" ]]; then
         _lst="$(lsinitcpio "${_tmp}/initrd.img" 2>/dev/null)"
         info "initrd entries: $(wc -l <<<"${_lst}")  size: $(du -h "${_tmp}/initrd.img" | cut -f1)"
         # Calamares' luksbootkeyfile module drops /crypto_keyfile.bin into the
@@ -1116,7 +1181,7 @@ if [[ -n "${ESP:-}" && -f "${ESP}/EFI/BOOT/grubx64.efi" ]] && has lsinitcpio; th
         _fl="$(grep -E '^[[:space:]]*FILES=' /etc/mkinitcpio.conf | tail -1)"; info "mkinitcpio ${_fl:-FILES= <none>}"
     fi
     rm -rf "${_tmp}"
-    if has sbverify; then info "signature on grubx64.efi: $(sbverify --list "${ESP}/EFI/BOOT/grubx64.efi" 2>/dev/null | grep -E 'subject|signature [0-9]' | head -3 | tr -s ' ' | tr '\n' ' ')"; fi
+    if has sbverify; then info "signature on the boot image: $(sbverify --list "${_dimg}" 2>/dev/null | grep -E 'subject|signature [0-9]' | head -3 | tr -s ' ' | tr '\n' ' ')"; fi
 fi
 
 section "16. Deep: LUKS header"
@@ -1350,7 +1415,7 @@ fi
 section "20. Deep: ESP contents and previous boot"
 if [[ -n "${ESP:-}" ]]; then
     show "find ${ESP} -type f -printf '%10s  %TY-%Tm-%Td  %p\n' | sort -k3" 30
-    _stray="$(find "${ESP}" -type f ! -path "*/EFI/BOOT/*" ! -path "*/EFI/Linux/*" ! -path "*/EFI/maze-recovery/*" ! -path "*/EFI/systemd/*" ! -path "*/loader/*" ! -name 'MOK.cer' 2>/dev/null)"
+    _stray="$(find "${ESP}" -type f ! -path "*/EFI/BOOT/*" ! -path "*/EFI/Linux/*" ! -path "*/EFI/maze-recovery/*" ! -path "*/EFI/maze/*" ! -path "*/EFI/maze-trial/*" ! -path "*/EFI/systemd/*" ! -path "*/loader/*" ! -name 'MOK.cer' 2>/dev/null)"
     [[ -n "${_stray}" ]] && info "files on the ESP outside the known layout: $(tr '\n' ' ' <<<"${_stray}")" || pass "ESP holds only the known layout"
     _du="$(du -sh "${ESP}/EFI/Linux" 2>/dev/null | cut -f1)"; info "EFI/Linux (UKIs): ${_du}"
 fi

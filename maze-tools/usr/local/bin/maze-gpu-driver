@@ -220,7 +220,32 @@ verify_boot_chain() {
         return 1
     fi
 
-    # The kernel grubx64.efi is SUPPOSED to carry: the one pinned with the
+# The image that holds the kernel the next start boots: that kernel's UKI under
+    # the boot menu of maze-secureboot >= 3.0 (\EFI\maze, default in
+    # EFI/maze/default-kernel), EFI/BOOT/grubx64.efi on the pre-3.0 chain (the one
+    # with a grubx64.efi.maze-kver marker).
+    maze_boot_image() {
+        local e="$1" k f
+        if [[ -r "$e/EFI/BOOT/grubx64.efi.maze-kver" || ! -s "$e/EFI/maze/grubx64.efi" ]]; then
+            [[ -f "$e/EFI/BOOT/grubx64.efi" ]] && { printf '%s\n' "$e/EFI/BOOT/grubx64.efi"; return 0; }
+            return 1
+        fi
+        k="$(tr -d '[:space:]' < "$e/EFI/maze/default-kernel" 2>/dev/null)"
+        [[ -n "$k" ]] || return 1
+        for f in "$e"/EFI/Linux/*-"$k".efi "$e"/EFI/Linux/*-"$k"+*.efi; do
+            [[ -f "$f" ]] && { printf '%s\n' "$f"; return 0; }
+        done
+        return 1
+    }
+    # The kernel version the next start boots (both layouts).
+    maze_boot_kver() {
+        local k
+        k="$(tr -d '[:space:]' < "$1/EFI/maze/default-kernel" 2>/dev/null)"
+        [[ -n "$k" ]] || k="$(tr -d '[:space:]' < "$1/EFI/BOOT/grubx64.efi.maze-kver" 2>/dev/null)"
+        [[ -n "$k" ]] && printf '%s\n' "$k"
+    }
+
+    # The kernel the boot image is SUPPOSED to carry: the one pinned with the
     # Kernel Switcher (/etc/maze/kernel-default), if that kernel is installed and
     # has a UKI — the same rule maze-sb-sign applies — otherwise the newest.
     # Comparing against the newest unconditionally reported every machine with
@@ -231,7 +256,7 @@ verify_boot_chain() {
         for f in /usr/lib/modules/*/pkgbase; do
             [[ -r "${f}" && "$(cat "${f}")" == "${pin}" ]] || continue
             f="${f%/pkgbase}"; f="${f##*/}"
-            if [[ -f "/usr/lib/modules/${f}/vmlinuz" ]] && compgen -G "${esp}/EFI/Linux/*${f}.efi" >/dev/null; then
+            if [[ -f "/usr/lib/modules/${f}/vmlinuz" ]] && { compgen -G "${esp}/EFI/Linux/*${f}.efi" || compgen -G "${esp}/EFI/Linux/*${f}+*.efi"; } >/dev/null; then
                 kver="${f}"
                 log "verify: boot default is pinned to '${pin}' (${kver})"
             fi
@@ -250,7 +275,7 @@ verify_boot_chain() {
                    done | sort -rV); do
             [[ "${f}" == "${kver}" ]] && continue
             modinfo -k "${f}" -n nvidia >/dev/null 2>&1 || continue
-            compgen -G "${esp}/EFI/Linux/*${f}.efi" >/dev/null || continue
+            { compgen -G "${esp}/EFI/Linux/*${f}.efi" || compgen -G "${esp}/EFI/Linux/*${f}+*.efi"; } >/dev/null || continue
             log "verify: ${kver} has no NVIDIA module — expecting maze-sb-sign's fallback ${f}"
             kver="${f}"
             break
@@ -259,7 +284,7 @@ verify_boot_chain() {
 
     # 1) The ESP must carry a UKI for the kernel that is expected to boot.
     uki=""
-    for f in "${esp}"/EFI/Linux/*"${kver}".efi; do
+    for f in "${esp}"/EFI/Linux/*"${kver}".efi "${esp}"/EFI/Linux/*"${kver}"+*.efi; do
         if [[ -f "${f}" ]]; then uki="${f}"; fi
     done
     if [[ -z "${uki}" ]]; then
@@ -269,10 +294,11 @@ verify_boot_chain() {
         log "verify: UKI present for ${kver} — $(basename "${uki}")"
     fi
 
-    # 2) Under the shim chain, grubx64.efi is what actually boots. It is a
-    #    SEPARATE copy of the UKI, so a correct EFI/Linux says nothing about it.
-    grub="${esp}/EFI/BOOT/grubx64.efi"
-    if [[ -f "${grub}" ]]; then
+    # 2) The image the next start boots: the boot menu's default kernel
+    #    (maze-secureboot >= 3.0) or, on the pre-3.0 chain, grubx64.efi — a
+    #    SEPARATE copy of the UKI, so a correct EFI/Linux said nothing about it.
+    grub="$(maze_boot_image "${esp}" || true)"
+    if [[ -n "${grub}" && -f "${grub}" ]]; then
         gk=""
         if command -v objcopy >/dev/null 2>&1; then
             gk="$(objcopy -O binary --only-section=.uname "${grub}" /dev/stdout 2>/dev/null \
@@ -282,15 +308,15 @@ verify_boot_chain() {
             gk="$(grep -aoE '[0-9]+\.[0-9]+\.[0-9]+-arch[0-9]+-[0-9]+' "${grub}" 2>/dev/null | sort -u | head -1)"
         fi
         if [[ "${gk}" == "${kver}" ]]; then
-            log "verify: grubx64.efi boots ${kver} — matches the installed kernel"
+            log "verify: the boot image starts ${kver} — matches the installed kernel"
         elif [[ -n "${gk}" ]]; then
-            warn "verify: grubx64.efi boots ${gk}, but the installed kernel is ${kver}"
+            warn "verify: the boot image starts ${gk}, but the installed kernel is ${kver}"
             if [[ ! -d "/usr/lib/modules/${gk}" ]]; then
                 warn "verify: ${gk} has NO modules on disk — this machine would NOT boot"
             fi
             rc=1
         else
-            warn "verify: could not read a kernel version out of grubx64.efi"
+            warn "verify: could not read a kernel version out of the boot image"
             rc=1
         fi
     fi
