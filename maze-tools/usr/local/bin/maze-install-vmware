@@ -54,8 +54,16 @@ if ! paru -S --needed vmware-keymaps; then
     echo "!! vmware-keymaps failed to build. Check your internet connection and re-run 'maze-install-vmware'." >&2
     exit 1
 fi
-echo ">> Installing VMware Workstation + guest tools from the AUR (this downloads a large bundle)..."
-if ! paru -S --needed vmware-workstation open-vm-tools; then
+# open-vm-tools is the GUEST side (for Maze running inside a VMware VM). On a
+# host it does nothing: its units carry ConditionVirtualization=vmware, so they
+# sit "enabled" and never start, and maze-audit rightly flags them. Only pull
+# it in when this machine itself is a VMware guest.
+guest_tools=()
+if [[ "$(systemd-detect-virt --vm 2>/dev/null)" == vmware ]]; then
+    guest_tools=(open-vm-tools)
+fi
+echo ">> Installing VMware Workstation from the AUR (this downloads a large bundle)..."
+if ! paru -S --needed vmware-workstation "${guest_tools[@]}"; then
     echo "!! VMware install failed. Check your internet connection and re-run 'maze-install-vmware'." >&2
     exit 1
 fi
@@ -94,8 +102,14 @@ fi
 
 echo ">> Enabling VMware host services (networking + USB passthrough)..."
 sudo systemctl enable --now vmware-networks.service vmware-usbarbitrator.service 2>/dev/null || true
-# Guest integration services — harmless on bare metal, useful inside a VM.
-sudo systemctl enable --now vmtoolsd.service vmware-vmblock-fuse.service 2>/dev/null || true
+if (( ${#guest_tools[@]} )); then
+    echo ">> This is a VMware guest: enabling the guest integration services..."
+    sudo systemctl enable --now vmtoolsd.service vmware-vmblock-fuse.service 2>/dev/null || true
+elif systemctl is-enabled --quiet vmtoolsd.service 2>/dev/null; then
+    # An earlier run of this script enabled the guest tools on the host.
+    echo ">> Turning off VMware guest services left enabled on this host by an earlier run..."
+    sudo systemctl disable vmtoolsd.service vmware-vmblock-fuse.service 2>/dev/null || true
+fi
 
 echo ""
 echo ">> Done. Launch VMware Workstation from the application menu or run 'vmware'."

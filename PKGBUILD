@@ -15,11 +15,11 @@
 
 pkgname=maze-tools
 pkgver=2.3.0
-pkgrel=11
+pkgrel=14
 pkgdesc="Maze Linux in-house utility suite (mazelinux, welcome, control center, kernel switcher, guard, sentinel, panic, MAC/GPU helpers, system doctor, maze-audit, maze-exercise, maze-selftest)"
 arch=('any')
 url="https://mazelinux.com.tr"
-license=('GPL3')
+license=('GPL3' 'MIT')  # MIT: bundled Phosphor icons (usr/local/lib/maze/icons/phosphor/LICENSE)
 depends=(
   'python'
   'pyside6'

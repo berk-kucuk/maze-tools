@@ -34,6 +34,7 @@ import re
 import shutil
 import sys
 import time
+from collections import deque
 import urllib.parse
 
 os.environ.setdefault("QT_QPA_PLATFORM", "xcb")
@@ -41,18 +42,33 @@ os.environ.setdefault("QT_QPA_PLATFORM", "xcb")
 sys.path.insert(0, "/usr/local/lib/maze")
 import maze_status  # noqa: E402
 import maze_ui as ui  # noqa: E402
+import maze_i18n  # noqa: E402
 from maze_i18n import current_language, set_language, tr  # noqa: E402
 from PySide6.QtCore import (  # noqa: E402
     QObject,
     QPoint,
+    QPointF,
     QProcess,
+    QRectF,
     QRunnable,
+    QSize,
     Qt,
     QThreadPool,
     QTimer,
     Signal,
 )
-from PySide6.QtGui import QAction, QFont  # noqa: E402
+from PySide6.QtGui import (  # noqa: E402
+    QAction,
+    QColor,
+    QFont,
+    QIcon,
+    QImage,
+    QPainter,
+    QPainterPath,
+    QPen,
+    QPixmap,
+)
+from PySide6.QtSvg import QSvgRenderer  # noqa: E402
 from PySide6.QtNetwork import QLocalServer, QLocalSocket  # noqa: E402
 from PySide6.QtWidgets import (  # noqa: E402
     QApplication,
@@ -67,6 +83,7 @@ from PySide6.QtWidgets import (  # noqa: E402
     QPlainTextEdit,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QStackedWidget,
     QSystemTrayIcon,
     QVBoxLayout,
@@ -74,12 +91,18 @@ from PySide6.QtWidgets import (  # noqa: E402
 )
 
 APP_ID = "maze-control-center"
-WIN_W, WIN_H = 1000, 680
+WIN_W, WIN_H = 1180, 780
+MIN_W, MIN_H = 940, 620
 WARN_AMBER = "#e0a458"
 UPDATE_STALE_DAYS = 14
 WATCH_INTERVAL_MS = 60_000
 
 CONFIG_PATH = os.path.expanduser("~/.config/maze/control-center.json")
+# Findings of the last maze-audit run, so the Audit page still shows them after
+# a restart. Only the WARN/FAIL lines and their hints, never the full report
+# (that stays root-only in /var/tmp); 0600 in the user's own cache anyway.
+AUDIT_CACHE = os.path.expanduser("~/.cache/maze/control-center-audit.json")
+AUDIT_SECTIONS = 23  # maze-audit --deep prints sections 1..23 (21 = --lynis only)
 AUTOSTART_PATH = os.path.expanduser(f"~/.config/autostart/{APP_ID}.desktop")
 SELF_PATH = "/usr/local/bin/maze-control-center"
 
@@ -118,17 +141,35 @@ APP_NAMES = {"maze-cloak": "Maze Cloak", "mullvad-vpn": "Mullvad VPN",
 TRANSLATION_ISSUES_URL = "https://github.com/berk-kucuk/maze-tools/issues/new"
 
 NAV = [
-    ("view-statistics", "Overview"),
-    (("package-x-generic", "applications-other", "emblem-system"), "Maze"),
-    ("security-high", "Security"),
-    ("user-identity", "Privacy"),
-    ("network-wired", "Network"),
-    ("applications-science", "AI"),
-    ("lock", "Hardening"),
-    ("computer", "System"),
-    ("applications-utilities", "Maintenance"),
+    ("squares-four", "Overview"),
+    ("maze-logo", "Maze"),
+    ("shield-check", "Security"),
+    ("eye-slash", "Privacy"),
+    ("globe-hemisphere-west", "Network"),
+    ("sparkle", "AI"),
+    ("lock-key", "Hardening"),
+    ("heartbeat", "System"),
+    ("wrench", "Maintenance"),
+    ("list-checks", "Audit"),
 ]
+# Row icons, by the name shown on the row.
+ROW_ICONS = {
+    "Maze Guard": "shield-checkered", "Qlam": "bug-beetle", "Maze Cloak": "detective",
+    "Maze Sentinel": "eye", "Maze Secure Boot": "seal-check", "Secure Boot": "seal-check",
+    "Maze Snapshots": "clock-counter-clockwise", "Maze Capsule": "vault",
+    "Maze AI": "sparkle", "Maze Hardware": "toggle-right", "Maze Kernel": "linux-logo",
+    "Maze Store": "storefront", "AppArmor": "shield", "firewalld": "wall",
+    "auditd": "scroll",
+}
 PAGE = {label: i for i, (_icon, label) in enumerate(NAV)}
+# Sidebar order and grouping; the stack keeps NAV's order (PAGE indexes).
+NAV_GROUPS = [
+    (None, ["Overview"]),
+    ("Protection", ["Security", "Privacy", "Network", "Hardening"]),
+    ("System", ["System", "Maintenance", "Audit"]),
+    ("Apps", ["Maze", "AI"]),
+]
+NAV_TITLE = {"Maze": "Maze components", "System": "System health"}
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -249,6 +290,8 @@ def collect_snapshot() -> dict:
         "batteries": ms.battery_health(),
         "last_upgrade": ms.last_system_upgrade(),
         "snapshots": ms.snapshot_info(),
+        "encrypted": ms.root_encrypted(),
+        "uptime": ms.uptime_seconds(),
         "taken": time.time(),
     }
     return snap
@@ -266,81 +309,801 @@ def collect_watch() -> dict:
 # ─────────────────────────────────────────────────────────────────────────────
 # Widgets
 # ─────────────────────────────────────────────────────────────────────────────
+# ─────────────────────────────────────────────────────────────────────────────
+# Design system
+#
+# True black stays (Maze's OLED identity); structure comes from a settings-app
+# layout: grouped cards with hairline dividers, status chips, one button style
+# with three weights, a fixed page header and a content column of bounded
+# width so a maximised window does not stretch rows across the screen.
+# ─────────────────────────────────────────────────────────────────────────────
+SURFACE = "rgba(255,255,255,0.045)"
+SURFACE_BORDER = "rgba(255,255,255,0.075)"
+DIVIDER = "rgba(255,255,255,0.065)"
+SIDEBAR_FILL = QColor(255, 255, 255, 9)
+CONTENT_MAX_W = 980
+PAGE_PAD = 32
+SIDEBAR_W = 236
+
+SCROLL_CSS = """
+    QScrollArea { background: transparent; border: none; }
+    QScrollBar:vertical { background: transparent; width: 10px; margin: 4px 2px; }
+    QScrollBar::handle:vertical { background: rgba(255,255,255,0.14);
+                                  border-radius: 3px; min-height: 36px; }
+    QScrollBar::handle:vertical:hover { background: rgba(255,255,255,0.28); }
+    QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
+    QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: transparent; }
+"""
+
+
+# Icons: Phosphor (regular weight, MIT; icons/phosphor/LICENSE), bundled so
+# every glyph is one consistent line style. Theme icons were tinted flat and
+# turned into squares (a filled "cpu" glyph tinted white is a white square).
+ICON_DIR = os.path.join(os.path.dirname(os.path.abspath(ui.__file__)),
+                        "icons", "phosphor")
+# freedesktop names other modules hand us (maze_status.system_facts) -> Phosphor
+ICON_ALIASES = {
+    "cpu": "cpu",
+    "memory": "memory",
+    "video-display": "graphics-card",
+    "application-x-sharedlib": "puzzle-piece",
+    "temperature-normal": "thermometer",
+    "drive-harddisk-root": "hard-drives",
+    "utilities-system-monitor": "linux-logo",
+    "preferences-desktop-display": "desktop",
+}
+_ICON_CACHE: dict[tuple, QPixmap] = {}
+
+
+def icon_pm(names, px: int, tint: str | None = None) -> QPixmap:
+    """A bundled Phosphor icon (tinted), else the theme icon as before."""
+    tint = tint or ui.TEXT
+    for name in (names,) if isinstance(names, str) else names:
+        ph = ICON_ALIASES.get(name, name)
+        path = os.path.join(ICON_DIR, f"{ph}.svg")
+        if not os.path.isfile(path):
+            continue
+        app = QApplication.instance()
+        dpr = app.devicePixelRatio() if app is not None else 1.0
+        key = (ph, px, tint, dpr)
+        pm = _ICON_CACHE.get(key)
+        if pm is None:
+            side = max(1, int(round(px * dpr)))
+            img = QImage(side, side, QImage.Format_ARGB32_Premultiplied)
+            img.fill(Qt.transparent)
+            p = QPainter(img)
+            p.setRenderHint(QPainter.Antialiasing)
+            QSvgRenderer(path).render(p, QRectF(0, 0, side, side))
+            p.setCompositionMode(QPainter.CompositionMode_SourceIn)
+            p.fillRect(img.rect(), QColor(tint))
+            p.end()
+            pm = QPixmap.fromImage(img)
+            pm.setDevicePixelRatio(dpr)
+            _ICON_CACHE[key] = pm
+        return pm
+    return ui.themed_pixmap(names, px, tint)
+
+
+def icon_label(names, px: int = 18, tint: str | None = None) -> QLabel:
+    lab = QLabel()
+    lab.setStyleSheet("background: transparent;")
+    lab.setFixedSize(px, px)
+    pm = icon_pm(names, px, tint)
+    if not pm.isNull():
+        lab.setPixmap(pm)
+    return lab
+
+
+def _rgba(color: str, alpha: float) -> str:
+    c = QColor(color)
+    return f"rgba({c.red()},{c.green()},{c.blue()},{alpha})"
+
+
+def text_label(text: str, size: float, color: str,
+               weight: QFont.Weight = QFont.Normal, wrap: bool = False) -> QLabel:
+    lab = ui.plain_label(text)
+    lab.setFont(ui.font(size, weight))
+    lab.setStyleSheet(f"color: {color}; background: transparent;")
+    if wrap:
+        # Wrap, and never let one long line set the page's minimum width.
+        lab.setWordWrap(True)
+        lab.setMinimumWidth(1)
+    return lab
+
+
 def small_button(text: str, kind: str = "ghost") -> QPushButton:
-    btn = ui.pill_button(text, kind)
+    """The one button style: 'primary' (white), 'ghost' (outlined) or 'danger'."""
+    btn = QPushButton(text)
+    btn.setCursor(Qt.PointingHandCursor)
     btn.setFixedHeight(30)
-    btn.setFont(ui.font(9, QFont.Medium))
+    btn.setFont(ui.font(9.5, QFont.DemiBold if kind == "primary" else QFont.Medium))
+    if kind == "primary":
+        css = (f"QPushButton {{ color: #0b0b0d; background: {ui.ACCENT}; border: none;"
+               " border-radius: 8px; padding: 0 14px; }"
+               "QPushButton:hover { background: #ffffff; }"
+               "QPushButton:pressed { background: #d9dadf; }"
+               f"QPushButton:disabled {{ color: {ui.FAINT};"
+               " background: rgba(255,255,255,0.06); }")
+    elif kind == "danger":
+        # Quiet until hovered: a page of services must not read as a page of alarms.
+        css = (f"QPushButton {{ color: {ui.BAD_RED}; background: transparent;"
+               " border: 1px solid transparent; border-radius: 8px;"
+               " padding: 0 13px; }"
+               f"QPushButton:hover {{ color: #ffffff; background: {_rgba(ui.BAD_RED, 0.30)}; }}"
+               f"QPushButton:disabled {{ color: {ui.UNK_GRAY}; }}")
+    else:
+        css = (f"QPushButton {{ color: {ui.TEXT}; background: rgba(255,255,255,0.05);"
+               " border: 1px solid rgba(255,255,255,0.10); border-radius: 8px;"
+               " padding: 0 13px; }"
+               "QPushButton:hover { background: rgba(255,255,255,0.11);"
+               " border-color: rgba(255,255,255,0.16); }"
+               "QPushButton:pressed { background: rgba(255,255,255,0.16); }"
+               f"QPushButton:disabled {{ color: {ui.FAINT}; background: transparent; }}")
+    btn.setStyleSheet(css)
     return btn
 
 
+def copy_button(command: str) -> QPushButton:
+    b = small_button(tr("Copy"))
+    pm = icon_pm("copy", 14, ui.TEXT)
+    if not pm.isNull():
+        b.setIcon(QIcon(pm))
+        b.setIconSize(QSize(14, 14))
+
+    def copy() -> None:
+        QApplication.clipboard().setText(command)
+        b.setText(f"✓  {tr('Copied')}")
+        QTimer.singleShot(1600, lambda: b.setText(tr("Copy")))
+    b.clicked.connect(copy)
+    return b
+
+
+def _caps_spacing() -> float:
+    # Letter spacing breaks joined scripts (Arabic, Persian): none there.
+    return 0.0 if maze_i18n.is_rtl() else 1.1
+
+
 def section(text: str) -> QLabel:
-    lab = ui.plain_label(text)
-    lab.setStyleSheet(f"color: {ui.FAINT}; background: transparent;")
-    lab.setFont(QFont("Sans Serif", 9, QFont.Bold))
+    lab = text_label(ui.caps(text), 8, ui.FAINT, QFont.Bold)
+    lab.setFont(ui.font(8, QFont.Bold, _caps_spacing()))
+    lab.setContentsMargins(4, 0, 0, 2)
+    lab.setProperty("mazeSection", True)
     return lab
+
+
+def note(text: str) -> QLabel:
+    lab = text_label(text, 9, ui.FAINT, wrap=True)
+    lab.setContentsMargins(4, 0, 4, 0)
+    return lab
+
+
+class Dot(QWidget):
+    """A small status dot, top-aligned with a row's first text line."""
+
+    def __init__(self, color: str, size: int = 8) -> None:
+        super().__init__()
+        self._color = QColor(color)
+        self._size = size
+        self.setFixedSize(size + 2, 20)
+
+    def paintEvent(self, _event) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setPen(Qt.NoPen)
+        p.setBrush(self._color)
+        y = (self.height() - self._size) / 2
+        p.drawEllipse(QRectF(1, y, self._size, self._size))
+        p.end()
 
 
 _NO_DOT = object()
 
 
+def tone_of(state, color: str | None = None) -> str:
+    return color or (ui.OK_GREEN if state is True else
+                     ui.BAD_RED if state is False else ui.UNK_GRAY)
+
+
+def _row_frame() -> tuple[QFrame, QHBoxLayout]:
+    row = QFrame()
+    row.setObjectName("row")
+    row.setStyleSheet("QFrame#row { background: transparent; }")
+    row.setProperty("mazeRow", True)
+    lay = QHBoxLayout(row)
+    lay.setContentsMargins(16, 11, 12, 11)
+    lay.setSpacing(12)
+    return row, lay
+
+
 def action_row(title: str, state=_NO_DOT, status: str = "", detail: str = "",
                buttons: tuple[QPushButton, ...] = (),
-               color: str | None = None) -> QFrame:
-    """A pill row: status dot, title, optional detail line, status text and
-    action buttons. `state` True/False/None picks green/red/grey."""
-    row = QFrame()
-    row.setStyleSheet(f"QFrame {{ background: {ui.PILL_BG}; border-radius: 10px; }}")
-    lay = QHBoxLayout(row)
-    lay.setContentsMargins(14, 8, 10, 8)
-    lay.setSpacing(10)
-    tone = color or (ui.OK_GREEN if state is True else
-                     ui.BAD_RED if state is False else ui.UNK_GRAY)
-    if state is not _NO_DOT:
-        dot = QLabel("●")
-        dot.setStyleSheet(f"color: {tone}; background: transparent;")
-        dot.setFont(QFont("Sans Serif", 12))
-        lay.addWidget(dot, 0, Qt.AlignTop if detail else Qt.AlignVCenter)
+               color: str | None = None, icon=None) -> QFrame:
+    """One row of a group card: optional icon or status dot, title, an optional
+    detail line, a status chip and action buttons. `state` True/False/None
+    picks green/red/grey; `color` overrides the tone."""
+    row, lay = _row_frame()
+    tone = tone_of(state, color)
+    if icon is not None:
+        lay.addWidget(icon_label(icon, 18, ui.DIM), 0, Qt.AlignTop)
+    elif state is not _NO_DOT and not status:
+        lay.addWidget(Dot(tone), 0, Qt.AlignTop)
     col = QVBoxLayout()
     col.setSpacing(2)
-    name = ui.plain_label(title)
-    name.setStyleSheet(f"color: {ui.TEXT}; background: transparent;")
-    name.setFont(QFont("Sans Serif", 10, QFont.Bold))
-    col.addWidget(name)
+    col.addWidget(text_label(title, 10, ui.TEXT, QFont.Medium, wrap=True))
     if detail:
-        d = ui.plain_label(detail)
-        d.setWordWrap(True)
-        d.setStyleSheet(f"color: {ui.FAINT}; background: transparent;")
-        d.setFont(QFont("Sans Serif", 9))
-        col.addWidget(d)
+        col.addWidget(text_label(detail, 9, ui.FAINT, wrap=True))
     lay.addLayout(col, 1)
     if status:
-        st = ui.plain_label(status)
-        st.setStyleSheet(f"color: {tone if state is not _NO_DOT else ui.DIM};"
-                         " background: transparent;")
-        st.setFont(QFont("Sans Serif", 10, QFont.Bold))
-        lay.addWidget(st)
+        lay.addWidget(ui.chip(status, tone if state is not _NO_DOT else ui.DIM,
+                              dot=state is not _NO_DOT), 0, Qt.AlignVCenter)
     for b in buttons:
-        lay.addWidget(b)
+        lay.addWidget(b, 0, Qt.AlignVCenter)
     return row
 
 
-def summary_card(icon: str | tuple, title: str, value: str, tone: str) -> QFrame:
-    card = QFrame()
-    card.setStyleSheet(
-        f"QFrame {{ background: {ui.PILL_BG}; border-radius: 14px; border: none; }}")
-    lay = QVBoxLayout(card)
+def kv_row(label: str, value: str, good: bool | None = None) -> QFrame:
+    """A label on the left and its value on the right."""
+    row, lay = _row_frame()
+    if good is not None:
+        lay.addWidget(Dot(ui.OK_GREEN if good else ui.BAD_RED), 0, Qt.AlignVCenter)
+    lay.addWidget(text_label(label, 10, ui.TEXT, QFont.Medium))
+    lay.addStretch(1)
+    val = text_label(value, 9.5, ui.DIM, wrap=True)
+    val.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+    val.setTextInteractionFlags(Qt.TextSelectableByMouse)
+    lay.addWidget(val, 2)
+    return row
+
+
+def command_row(label: str, command: str) -> QFrame:
+    """A command to copy and run (risky or lasting changes are never run here)."""
+    row, lay = _row_frame()
+    col = QVBoxLayout()
+    col.setSpacing(5)
+    col.addWidget(text_label(tr(label), 10, ui.TEXT, QFont.Medium, wrap=True))
+    code = ui.plain_label(command)
+    code.setFont(QFont(ui.MONO, 9))
+    code.setTextInteractionFlags(Qt.TextSelectableByMouse)
+    code.setStyleSheet(f"color: {ui.DIM}; background: rgba(255,255,255,0.05);"
+                       " border: 1px solid rgba(255,255,255,0.06);"
+                       " border-radius: 6px; padding: 3px 8px;")
+    code.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Fixed)
+    col.addWidget(code, 0, Qt.AlignLeft)
+    lay.addLayout(col, 1)
+    lay.addWidget(copy_button(command), 0, Qt.AlignVCenter)
+    return row
+
+
+class Group(QFrame):
+    """A rounded card holding rows separated by hairlines."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.setObjectName("group")
+        self.setStyleSheet(f"QFrame#group {{ background: {SURFACE};"
+                           f" border: 1px solid {SURFACE_BORDER}; border-radius: 12px; }}")
+        self._lay = QVBoxLayout(self)
+        self._lay.setContentsMargins(0, 2, 0, 2)
+        self._lay.setSpacing(0)
+        self._rows = 0
+
+    def add_row(self, w: QWidget) -> None:
+        if self._rows:
+            line = QFrame()
+            line.setFixedHeight(1)
+            line.setStyleSheet(f"background: {DIVIDER}; border: none;")
+            wrap = QHBoxLayout()
+            wrap.setContentsMargins(16, 0, 0, 0)
+            wrap.addWidget(line)
+            self._lay.addLayout(wrap)
+        self._lay.addWidget(w)
+        self._rows += 1
+
+
+def card() -> tuple[QFrame, QVBoxLayout]:
+    c = QFrame()
+    c.setObjectName("card")
+    c.setStyleSheet(f"QFrame#card {{ background: {SURFACE};"
+                    f" border: 1px solid {SURFACE_BORDER}; border-radius: 12px; }}")
+    lay = QVBoxLayout(c)
     lay.setContentsMargins(18, 16, 18, 16)
-    lay.setSpacing(4)
-    lay.addWidget(ui.icon_label(icon, 26))
-    val = ui.plain_label(value)
-    val.setStyleSheet(f"color: {tone}; background: transparent;")
-    val.setFont(QFont("Sans Serif", 17, QFont.Bold))
-    lay.addWidget(val)
-    name = ui.plain_label(title)
-    name.setStyleSheet(f"color: {ui.DIM}; background: transparent;")
-    name.setFont(QFont("Sans Serif", 9))
-    lay.addWidget(name)
-    return card
+    lay.setSpacing(6)
+    return c, lay
+
+
+class PageBody:
+    """The page column. Consecutive rows are gathered into one Group card, so
+    each page is written as a flat list of sections and rows."""
+
+    def __init__(self, lay: QVBoxLayout) -> None:
+        self._lay = lay
+        self._group: Group | None = None
+        self._empty = True
+
+    def addWidget(self, w: QWidget, *args) -> None:  # noqa: N802
+        if w.property("mazeRow"):
+            if self._group is None:
+                self._group = Group()
+                self._lay.addWidget(self._group)
+                self._empty = False
+            self._group.add_row(w)
+            return
+        self._group = None
+        if w.property("mazeSection") and not self._empty:
+            self._lay.addSpacing(12)
+        self._lay.addWidget(w, *args)
+        self._empty = False
+
+    def addLayout(self, layout, *args) -> None:  # noqa: N802
+        self._group = None
+        self._lay.addLayout(layout, *args)
+        self._empty = False
+
+    def addSpacing(self, _n: int = 0) -> None:  # noqa: N802
+        # Sections space themselves; a spacing only ends the current card.
+        if self._group is not None:
+            self._group = None
+            self._lay.addSpacing(4)
+
+    def addStretch(self, n: int = 1) -> None:  # noqa: N802
+        self._group = None
+        self._lay.addStretch(n)
+
+
+def bounded(inner: QWidget) -> QWidget:
+    """Centre `inner` and cap its width at CONTENT_MAX_W."""
+    wrap = QWidget()
+    wrap.setStyleSheet("background: transparent;")
+    h = QHBoxLayout(wrap)
+    h.setContentsMargins(0, 0, 0, 0)
+    h.addStretch(0)
+    inner.setMaximumWidth(CONTENT_MAX_W)
+    h.addWidget(inner, 1)
+    h.addStretch(0)
+    return wrap
+
+
+def stat_tile(icon, title: str, value: str, tone: str) -> QFrame:
+    c, lay = card()
+    top = QHBoxLayout()
+    top.setSpacing(8)
+    top.addWidget(icon_label(icon, 16, ui.DIM))
+    top.addWidget(text_label(title, 9, ui.DIM, QFont.Medium))
+    top.addStretch(1)
+    lay.addLayout(top)
+    lay.addSpacing(4)
+    lay.addWidget(text_label(value, 20, tone, QFont.DemiBold))
+    return c
+
+
+class Sparkline(QWidget):
+    """Recent history of a percentage as a filled line (0–100 %)."""
+
+    def __init__(self, history: deque) -> None:
+        super().__init__()
+        self._hist = history
+        self._tone = QColor(ui.OK_GREEN)
+        self.setFixedHeight(38)
+
+    def set_tone(self, tone: str) -> None:
+        self._tone = QColor(tone)
+        self.update()
+
+    def paintEvent(self, _event) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        w, h = self.width(), self.height()
+        p.setPen(QPen(QColor(255, 255, 255, 14), 1, Qt.DashLine))
+        p.drawLine(QPointF(0, h / 2), QPointF(w, h / 2))
+        pts = list(self._hist)
+        if len(pts) >= 2:
+            n = self._hist.maxlen or len(pts)
+            step = w / max(1, n - 1)
+            x0 = w - step * (len(pts) - 1)
+            line = QPainterPath()
+            for i, v in enumerate(pts):
+                x = x0 + i * step
+                y = h - 1.5 - (max(0.0, min(100.0, v)) / 100.0) * (h - 3)
+                line.moveTo(x, y) if i == 0 else line.lineTo(x, y)
+            area = QPainterPath(line)
+            area.lineTo(w, h)
+            area.lineTo(x0, h)
+            area.closeSubpath()
+            fill = QColor(self._tone)
+            fill.setAlpha(38)
+            p.fillPath(area, fill)
+            p.setPen(QPen(self._tone, 1.6))
+            p.drawPath(line)
+        p.end()
+
+
+class MeterTile(QFrame):
+    """Live load tile: label, percent, a history chart and a detail line."""
+
+    def __init__(self, icon: str, label: str, history: deque) -> None:
+        super().__init__()
+        self.setObjectName("card")
+        self.setStyleSheet(f"QFrame#card {{ background: {SURFACE};"
+                           f" border: 1px solid {SURFACE_BORDER}; border-radius: 12px; }}")
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(16, 13, 16, 12)
+        lay.setSpacing(8)
+        top = QHBoxLayout()
+        top.setSpacing(8)
+        top.addWidget(icon_label(icon, 15, ui.DIM))
+        top.addWidget(text_label(label, 9, ui.DIM, QFont.Medium))
+        top.addStretch(1)
+        self._val = text_label("—", 13, ui.TEXT, QFont.DemiBold)
+        top.addWidget(self._val)
+        lay.addLayout(top)
+        self._spark = Sparkline(history)
+        lay.addWidget(self._spark)
+        self._detail = text_label("", 8.5, ui.FAINT)
+        lay.addWidget(self._detail)
+        if history:
+            self.update_value(history[-1], None)
+
+    def update_value(self, percent: float, detail: str | None) -> None:
+        p = max(0.0, min(100.0, percent))
+        self._val.setText(f"{p:.0f}%")
+        self._spark.set_tone(ui.OK_GREEN if p < 70 else (WARN_AMBER if p < 90 else ui.BAD_RED))
+        if detail is not None:
+            self._detail.setText(detail)
+
+
+class StatusTile(QFrame):
+    """A protection tile: tinted icon, name and state; opens its page."""
+
+    def __init__(self, icon, title: str, value: str, tone: str, on_click=None) -> None:
+        super().__init__()
+        self.setObjectName("tile")
+        self._on_click = on_click
+        self._css = ("QFrame#tile { background: %s; border-radius: 12px;"
+                     " border: 1px solid %%s; }" % SURFACE)
+        self._paint_border(False)
+        if on_click:
+            self.setCursor(Qt.PointingHandCursor)
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(14, 12, 14, 12)
+        lay.setSpacing(12)
+        lay.addWidget(status_badge(icon, tone, 34), 0, Qt.AlignVCenter)
+        col = QVBoxLayout()
+        col.setSpacing(1)
+        col.addWidget(text_label(title, 8.5, ui.DIM, QFont.Medium, wrap=True))
+        col.addWidget(text_label(value, 10.5, ui.TEXT, QFont.DemiBold, wrap=True))
+        lay.addLayout(col, 1)
+
+    def _paint_border(self, hover: bool) -> None:
+        self.setStyleSheet(self._css % (
+            "rgba(255,255,255,0.18)" if hover else SURFACE_BORDER))
+
+    def enterEvent(self, event) -> None:  # noqa: N802
+        if self._on_click:
+            self._paint_border(True)
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        self._paint_border(False)
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        if self._on_click and event.button() == Qt.LeftButton:
+            self._on_click()
+        super().mousePressEvent(event)
+
+
+class ScoreRing(QWidget):
+    """A percentage drawn as a ring."""
+
+    def __init__(self, percent: int, tone: str, size: int = 96) -> None:
+        super().__init__()
+        self._p = max(0, min(100, int(percent)))
+        self._tone = QColor(tone)
+        self.setFixedSize(size, size)
+
+    def paintEvent(self, _event) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        w = 7.0
+        r = QRectF(w / 2, w / 2, self.width() - w, self.height() - w)
+        pen = QPen(QColor(255, 255, 255, 22), w)
+        pen.setCapStyle(Qt.RoundCap)
+        p.setPen(pen)
+        p.drawArc(r, 0, 360 * 16)
+        pen.setColor(self._tone)
+        p.setPen(pen)
+        p.drawArc(r, 90 * 16, -int(self._p * 3.6 * 16))
+        p.setPen(QColor(ui.TEXT))
+        p.setFont(ui.font(self.width() / 6.2, QFont.DemiBold))
+        p.drawText(self.rect(), Qt.AlignCenter, f"{self._p}%")
+        p.end()
+
+
+def status_badge(icon, tone: str, size: int = 48) -> QLabel:
+    lab = QLabel()
+    lab.setFixedSize(size, size)
+    lab.setAlignment(Qt.AlignCenter)
+    lab.setStyleSheet(f"background: {_rgba(tone, 0.14)}; border: 1px solid"
+                      f" {_rgba(tone, 0.30)}; border-radius: {size // 2}px;")
+    pm = icon_pm(icon, size // 2, tone)
+    if not pm.isNull():
+        lab.setPixmap(pm)
+    return lab
+
+
+# ── window chrome ────────────────────────────────────────────────────────────
+class Shell(QWidget):
+    """The window surface: true black, the sidebar a shade lighter, a hairline
+    rim; square corners when maximised."""
+
+    def __init__(self, parent: QWidget) -> None:
+        super().__init__(parent)
+        self.radius = 12
+
+    def paintEvent(self, _event) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        r = QRectF(self.rect())
+        path = QPainterPath()
+        path.addRoundedRect(r, self.radius, self.radius)
+        p.fillPath(path, QColor(0, 0, 0))
+        side = QRectF(r)
+        rtl = self.layoutDirection() == Qt.RightToLeft
+        if rtl:
+            side.setLeft(r.right() - SIDEBAR_W)
+        else:
+            side.setRight(r.left() + SIDEBAR_W)
+        p.save()
+        p.setClipPath(path)
+        p.fillRect(side, SIDEBAR_FILL)
+        x = side.left() if rtl else side.right()
+        p.setPen(QPen(QColor(255, 255, 255, 18), 1))
+        p.drawLine(QPointF(x, r.top()), QPointF(x, r.bottom()))
+        p.restore()
+        if self.radius:
+            p.setPen(QPen(QColor(255, 255, 255, 34), 1))
+            p.drawRoundedRect(r.adjusted(0.5, 0.5, -0.5, -0.5), self.radius, self.radius)
+        p.end()
+
+
+class DragArea(QWidget):
+    """Empty space that moves the window (and maximises on double-click)."""
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.LeftButton:
+            h = self.window().windowHandle()
+            if h is not None:
+                h.startSystemMove()
+
+    def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802
+        w = self.window()
+        w.showNormal() if w.isMaximized() else w.showMaximized()
+
+
+class WinButton(QPushButton):
+    """Minimise / maximise / close, drawn as thin glyphs."""
+
+    def __init__(self, kind: str, tip: str) -> None:
+        super().__init__()
+        self._kind = kind
+        self.setToolTip(tip)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setFixedSize(30, 30)
+        hover = _rgba(ui.BAD_RED, 0.85) if kind == "close" else "rgba(255,255,255,0.10)"
+        self.setStyleSheet("QPushButton { background: transparent; border: none;"
+                           " border-radius: 8px; }"
+                           f"QPushButton:hover {{ background: {hover}; }}")
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        super().paintEvent(event)
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setPen(QPen(QColor(ui.TEXT if self.underMouse() else ui.DIM), 1.3))
+        c = QRectF(self.rect()).center()
+        k = 5.0
+        if self._kind == "min":
+            p.drawLine(QPointF(c.x() - k, c.y()), QPointF(c.x() + k, c.y()))
+        elif self._kind == "max":
+            if self.window().isMaximized():
+                p.drawRect(QRectF(c.x() - k + 2, c.y() - k + 2, 2 * k - 2, 2 * k - 2))
+                p.drawPolyline([QPointF(c.x() - k + 2, c.y() - k), QPointF(c.x() + k, c.y() - k),
+                                QPointF(c.x() + k, c.y() + k - 2)])
+            else:
+                p.drawRect(QRectF(c.x() - k, c.y() - k, 2 * k, 2 * k))
+        else:
+            p.drawLine(QPointF(c.x() - k, c.y() - k), QPointF(c.x() + k, c.y() + k))
+            p.drawLine(QPointF(c.x() + k, c.y() - k), QPointF(c.x() - k, c.y() + k))
+        p.end()
+
+
+class EdgeGrip(QWidget):
+    """An invisible strip on a window edge that hands resizing to the
+    compositor (works on Wayland and X11)."""
+
+    def __init__(self, parent: QWidget, edges) -> None:
+        super().__init__(parent)
+        self._edges = edges
+        e = Qt.Edge
+        corner = {e.TopEdge | e.LeftEdge: Qt.SizeFDiagCursor,
+                  e.BottomEdge | e.RightEdge: Qt.SizeFDiagCursor,
+                  e.TopEdge | e.RightEdge: Qt.SizeBDiagCursor,
+                  e.BottomEdge | e.LeftEdge: Qt.SizeBDiagCursor}
+        cur = corner.get(edges)
+        if cur is None:
+            cur = Qt.SizeHorCursor if edges in (e.LeftEdge, e.RightEdge) else Qt.SizeVerCursor
+        self.setCursor(cur)
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.LeftButton:
+            h = self.window().windowHandle()
+            if h is not None:
+                h.startSystemResize(self._edges)
+
+
+class NavItem(QPushButton):
+    """Sidebar entry: icon, label and an issue-count badge."""
+
+    def __init__(self, icon, text: str) -> None:
+        super().__init__()
+        self.setCheckable(True)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setFixedHeight(36)
+        self._icon_names = icon
+        self._hover = False
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(10, 0, 8, 0)
+        lay.setSpacing(11)
+        self._icon = QLabel()
+        self._icon.setFixedSize(18, 18)
+        self._text = text_label(text, 10, ui.DIM, QFont.Medium)
+        self._badge = QLabel()
+        self._badge.setFont(ui.font(8, QFont.Bold))
+        self._badge.setFixedHeight(18)
+        self._badge.setAlignment(Qt.AlignCenter)
+        self._badge.hide()
+        for w in (self._icon, self._text, self._badge):
+            w.setAttribute(Qt.WA_TransparentForMouseEvents)
+            w.setStyleSheet("background: transparent;")
+        lay.addWidget(self._icon)
+        lay.addWidget(self._text, 1)
+        lay.addWidget(self._badge)
+        self.setStyleSheet("QPushButton { background: transparent; border: none;"
+                           " border-radius: 8px; }"
+                           "QPushButton:hover { background: rgba(255,255,255,0.05); }"
+                           "QPushButton:checked { background: rgba(255,255,255,0.10); }")
+        self.toggled.connect(lambda _on: self._restyle())
+        self._restyle()
+
+    def _restyle(self) -> None:
+        on = self.isChecked() or self._hover
+        color = ui.TEXT if on else ui.DIM
+        self._text.setStyleSheet(f"color: {color}; background: transparent;")
+        self._text.setFont(ui.font(10, QFont.DemiBold if self.isChecked() else QFont.Medium))
+        pm = icon_pm(self._icon_names, 18, color)
+        if not pm.isNull():
+            self._icon.setPixmap(pm)
+
+    def enterEvent(self, event) -> None:  # noqa: N802
+        self._hover = True
+        self._restyle()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        self._hover = False
+        self._restyle()
+        super().leaveEvent(event)
+
+    def set_badge(self, n: int, tone: str) -> None:
+        if not n:
+            self._badge.hide()
+            return
+        self._badge.setText(str(n) if n < 100 else "99+")
+        self._badge.setMinimumWidth(20)
+        self._badge.setStyleSheet(f"color: {tone}; background: {_rgba(tone, 0.16)};"
+                                  " border-radius: 9px; padding: 0 6px;")
+        self._badge.show()
+
+
+_AUDIT_SECTION = re.compile(r"^== (?:(\d+)[a-z]?\. )?(.+?) ==$")
+_AUDIT_FINDING = re.compile(r"^  \[(FAIL|WARN)\] (.*)$")
+_AUDIT_TOTALS = re.compile(r"PASS (\d+)\s+WARN (\d+)\s+FAIL (\d+)\s+info (\d+)")
+_AUDIT_REPORT = re.compile(r"^report written to (\S+)")
+# maze-doctor / maze-boot-check output nested in the audit as `| ` lines.
+_AUDIT_NESTED = re.compile(r"^\s+\|\s+\[(FAIL|WARN)\]\s+(.*)$")
+
+
+def parse_audit(text: str) -> dict:
+    """WARN/FAIL findings of a `maze-audit --no-color` run, grouped by section.
+
+    A finding is a `  [FAIL] …` / `  [WARN] …` line; the indented lines right
+    after it (a fix hint, or `| ` command output) are its details. Lines of the
+    nested maze-doctor output are `| `-prefixed, so they never count twice; the
+    closing Summary only repeats what was already collected and is skipped.
+    """
+    findings: list[dict] = []
+    section_name = ""
+    cur: dict | None = None
+    totals = None
+    report = ""
+    in_summary = False
+    nested: list[str] = []  # tool findings, attached to that tool's verdict line
+    for raw in _ANSI.sub("", text).splitlines():
+        line = raw.rstrip()
+        m = _AUDIT_SECTION.match(line)
+        if m:
+            cur = None
+            nested = []
+            section_name = m.group(2)
+            in_summary = section_name == "Summary"
+            continue
+        m = _AUDIT_TOTALS.search(line)
+        if m and in_summary:
+            totals = {k: int(v) for k, v in zip(("pass", "warn", "fail", "info"),
+                                                  m.groups())}
+            continue
+        m = _AUDIT_REPORT.match(line)
+        if m:
+            report = m.group(1)
+            continue
+        if in_summary:
+            continue
+        m = _AUDIT_NESTED.match(line)
+        if m:
+            nested.append(f"{m.group(1)}: {m.group(2).strip()}")
+            continue
+        m = _AUDIT_FINDING.match(line)
+        if m:
+            cur = {"level": m.group(1), "section": section_name,
+                   "text": m.group(2).strip(), "details": nested[:8]}
+            nested = []
+            findings.append(cur)
+            continue
+        if cur is not None and line.startswith("         "):
+            if len(cur["details"]) < 8:
+                d = line.strip()
+                cur["details"].append(d[2:] if d.startswith("| ") else d)
+            continue
+        cur = None
+    return {"findings": findings, "totals": totals, "report": report}
+
+
+def load_audit_cache() -> dict | None:
+    try:
+        with open(AUDIT_CACHE, encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) and "findings" in data else None
+    except (OSError, ValueError):
+        return None
+
+
+def save_audit_cache(data: dict) -> None:
+    try:
+        os.makedirs(os.path.dirname(AUDIT_CACHE), mode=0o700, exist_ok=True)
+        fd = os.open(AUDIT_CACHE + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+        os.replace(AUDIT_CACHE + ".tmp", AUDIT_CACHE)
+    except OSError:
+        pass
+
+
+def unit_display(unit: str) -> str:
+    """A failed-unit name as a person reads it.
+
+    systemd names desktop-launched apps like
+    `app-proton.vpn.app.gtk@51bbf42b501440c194c459b35f51dced.service` or
+    `app-Proton\\x20Mail\\x20Bridge@autostart.service`; shown raw they are long,
+    unbreakable tokens. Drop the .service suffix, the app- prefix, the
+    per-launch instance id / @autostart and decode systemd's \\xNN escapes.
+    """
+    user = unit.endswith(" (user)")
+    name = unit[:-len(" (user)")] if user else unit
+    name = re.sub(r"\\x([0-9a-fA-F]{2})", lambda m: chr(int(m.group(1), 16)), name)
+    if name.endswith(".service"):
+        name = name[:-len(".service")]
+    if name.startswith("app-"):
+        name = re.sub(r"@([0-9a-f]{16,}|autostart)$", "", name[len("app-"):])
+    return name + (" (user)" if user else "")
 
 
 def score_tone(score: int) -> str:
@@ -455,29 +1218,49 @@ class ControlCenter(QWidget):
         self._collecting = False
         self._meter_busy = False
         self._meters: dict = {}
+        # Meter history survives page rebuilds: 60 samples x 2 s = 2 minutes.
+        self._meter_hist: dict[str, deque] = {}
         self._nav_group: QButtonGroup | None = None
         self._watch_prev: dict | None = None
         self._watch_busy = False
         self._updates: tuple | None | str = "unknown"  # set by Check for updates
         self._procs: list[QProcess] = []
+        # Audit page: the running maze-audit (if any), its streamed output and
+        # the last parsed result. Kept here, not on the page, because pages are
+        # rebuilt on every refresh.
+        self._audit_proc: QProcess | None = None
+        self._audit_buf = ""
+        self._audit_step = ""
+        self._audit_progress: QLabel | None = None
+        self._audit_msg = ""
+        self._audit = load_audit_cache()
         self._settings = load_settings()
         self._async = Async(self)
         self._quitting = False
 
         self.setWindowTitle("Maze Control Center")
         self.setWindowIcon(ui.logo_icon())
-        self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowSystemMenuHint)
+        self.setWindowFlags(Qt.Window | Qt.FramelessWindowHint)
         self.setAttribute(Qt.WA_TranslucentBackground)
-        h = ui.fit_height(WIN_H)
-        self.setFixedSize(WIN_W, h)
+        self.setMinimumSize(MIN_W, MIN_H)
+        avail = QApplication.primaryScreen().availableGeometry()
+        self.resize(min(WIN_W, avail.width() - 48), min(WIN_H, avail.height() - 48))
 
-        root = ui.Glass(ui.make_watermark(), self)
-        root.setGeometry(0, 0, WIN_W, h)
-        self._row = QHBoxLayout(root)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        self._shell = Shell(self)
+        outer.addWidget(self._shell)
+        self._nav_items: dict[str, NavItem] = {}
+        self._row = QHBoxLayout(self._shell)
         self._row.setContentsMargins(0, 0, 0, 0)
         self._row.setSpacing(0)
         self._row.addWidget(self._build_sidebar())
         self._row.addWidget(self._build_content(), 1)
+        e = Qt.Edge
+        self._grips = [EdgeGrip(self, edges) for edges in (
+            e.LeftEdge, e.RightEdge, e.TopEdge, e.BottomEdge,
+            e.TopEdge | e.LeftEdge, e.TopEdge | e.RightEdge,
+            e.BottomEdge | e.LeftEdge, e.BottomEdge | e.RightEdge)]
 
         # cpu% is a delta between two /proc/stat samples: take the baseline now
         # so the first meter update (right after the first snapshot) is real.
@@ -506,7 +1289,7 @@ class ControlCenter(QWidget):
         self._collecting = True
         if hasattr(self, "_refresh_btn"):
             self._refresh_btn.setEnabled(False)
-            self._refresh_btn.setText(f"⟳  {tr('Refreshing…')}")
+            self._refresh_btn.setText(tr("Refreshing…"))
         self._async.run(collect_snapshot, self._snapshot_ready)
 
     def _snapshot_ready(self, snap) -> None:
@@ -515,6 +1298,7 @@ class ControlCenter(QWidget):
             snap = self._snap or {}
         self._snap = snap
         self._build_pages()
+        self._update_chrome()
         self._reset_refresh_button()
         self._refresh_meters(force=True)
         if getattr(self, "_refresh_again", False):
@@ -523,7 +1307,7 @@ class ControlCenter(QWidget):
     def _reset_refresh_button(self) -> None:
         if hasattr(self, "_refresh_btn"):
             self._refresh_btn.setEnabled(True)
-            self._refresh_btn.setText(f"⟳  {tr('Refresh')}")
+            self._refresh_btn.setText(tr("Refresh"))
 
     def _set_language(self, code: str) -> None:
         set_language(code)
@@ -566,6 +1350,8 @@ class ControlCenter(QWidget):
         if isinstance(metrics, Exception):
             return
         for mdef in metrics:
+            self._meter_hist.setdefault(mdef["key"], deque(maxlen=60)).append(
+                float(mdef["percent"]))
             meter = self._meters.get(mdef["key"])
             if meter is not None:
                 try:
@@ -654,14 +1440,7 @@ class ControlCenter(QWidget):
         dlg.show()
 
     def _copy_button(self, command: str) -> QPushButton:
-        b = small_button(f"⧉  {tr('Copy')}")
-
-        def copy() -> None:
-            QApplication.clipboard().setText(command)
-            b.setText(f"✓  {tr('Copied')}")
-            QTimer.singleShot(1600, lambda: b.setText(f"⧉  {tr('Copy')}"))
-        b.clicked.connect(copy)
-        return b
+        return copy_button(command)
 
     def _open_button(self, program: str, text: str | None = None) -> QPushButton:
         b = small_button(text or tr("Open"))
@@ -676,7 +1455,7 @@ class ControlCenter(QWidget):
     def _command_row(self, col: QVBoxLayout, label: str, command: str) -> None:
         """A copy-command row, shown only when its program is installed."""
         if self._command_available(command):
-            col.addWidget(ui.CommandRow(label, command))
+            col.addWidget(command_row(label, command))
 
     # -- updates / snapshots --------------------------------------------------
     def _check_updates(self) -> None:
@@ -774,7 +1553,8 @@ class ControlCenter(QWidget):
                 alerts.append(tr("{name} has stopped.").format(name=label))
         new_failed = [u for u in cur["failed"] if u not in prev["failed"]]
         if new_failed:
-            alerts.append(tr("Failed: {units}").format(units=", ".join(new_failed[:3])))
+            alerts.append(tr("Failed: {units}").format(
+                units=", ".join(unit_display(u) for u in new_failed[:3])))
         if cur["dns"].get("leak") and not prev["dns"].get("leak"):
             alerts.append(tr("DNS queries are bypassing the VPN."))
         if alerts:
@@ -819,60 +1599,113 @@ class ControlCenter(QWidget):
 
     # -- shell ----------------------------------------------------------------
     def _build_sidebar(self, current: int = 0) -> QWidget:
-        bar = QFrame()
-        bar.setFixedWidth(210)
-        bar.setStyleSheet("QFrame { background: rgba(255,255,255,0.025); }")
+        bar = QWidget()
+        bar.setFixedWidth(SIDEBAR_W)
+        bar.setStyleSheet("background: transparent;")
         lay = QVBoxLayout(bar)
-        lay.setContentsMargins(16, 20, 16, 16)
-        lay.setSpacing(3)
+        lay.setContentsMargins(14, 16, 14, 14)
+        lay.setSpacing(2)
 
+        head = DragArea()
+        hl = QHBoxLayout(head)
+        hl.setContentsMargins(8, 0, 0, 0)
+        hl.setSpacing(11)
         logo = QLabel()
-        logo.setAlignment(Qt.AlignCenter)
         logo.setStyleSheet("background: transparent;")
         pm = ui.logo_pixmap()
         if not pm.isNull():
-            logo.setPixmap(pm.scaled(48, 48, Qt.KeepAspectRatio, Qt.SmoothTransformation))
-        lay.addWidget(logo, 0, Qt.AlignHCenter)
-        word = ui.plain_label(tr("Control Center"))
-        word.setAlignment(Qt.AlignCenter)
-        word.setStyleSheet(f"color: {ui.TEXT}; background: transparent;")
-        word.setFont(QFont("Sans Serif", 12, QFont.Bold))
-        lay.addWidget(word)
-        lay.addSpacing(10)
+            dpr = self.devicePixelRatioF()
+            pm = pm.scaled(int(30 * dpr), int(30 * dpr), Qt.KeepAspectRatio,
+                           Qt.SmoothTransformation)
+            pm.setDevicePixelRatio(dpr)
+            logo.setPixmap(pm)
+        hl.addWidget(logo)
+        names = QVBoxLayout()
+        names.setSpacing(0)
+        names.addWidget(text_label(tr("Control Center"), 11.5, ui.TEXT, QFont.DemiBold))
+        names.addWidget(text_label("Maze Linux", 8.5, ui.FAINT))
+        hl.addLayout(names, 1)
+        lay.addWidget(head)
+        lay.addSpacing(18)
 
         self._nav_group = QButtonGroup(self)
         self._nav_group.setExclusive(True)
-        for i, (icon, label) in enumerate(NAV):
-            btn = ui.NavButton(icon, tr(label))
-            btn.setFixedHeight(38)
-            self._nav_group.addButton(btn, i)
-            lay.addWidget(btn)
-            if i == current:
-                btn.setChecked(True)
+        self._nav_items = {}
+        icons = dict((label, icon) for icon, label in NAV)
+        for group, labels in NAV_GROUPS:
+            if group:
+                lay.addSpacing(12)
+                g = text_label(ui.caps(tr(group)), 7.5, ui.FAINT, QFont.Bold)
+                g.setFont(ui.font(7.5, QFont.Bold, _caps_spacing()))
+                g.setContentsMargins(10, 0, 0, 4)
+                lay.addWidget(g)
+            for label in labels:
+                i = PAGE[label]
+                item = NavItem(icons[label], tr(NAV_TITLE.get(label, label)))
+                self._nav_group.addButton(item, i)
+                self._nav_items[label] = item
+                lay.addWidget(item)
+                if i == current:
+                    item.setChecked(True)
         self._nav_group.idClicked.connect(self._nav_clicked)
         lay.addStretch(1)
-        lang = ui.plain_label(tr("Language"))
-        lang.setStyleSheet(f"color: {ui.FAINT}; background: transparent;")
-        lang.setFont(QFont("Sans Serif", 8, QFont.Bold))
-        lay.addWidget(lang)
+
         lay.addWidget(ui.language_toggle(self._set_language))
         # Nobody reviews every language before a release, so ask the people
         # who read it every day. The issue title names the language.
         query = urllib.parse.urlencode(
             {"title": f"[{current_language()}] Translation: "})
         report = QLabel(
-            html.escape(tr("Spotted a wrong or awkward translation? Please let "
-                           "us know — every report helps."))
-            + f'<br><a href="{TRANSLATION_ISSUES_URL}?{html.escape(query)}" '
-            f'style="color: {ui.TEXT};">'
+            f'<a href="{TRANSLATION_ISSUES_URL}?{html.escape(query)}" '
+            f'style="color: {ui.FAINT}; text-decoration: none;">'
             + html.escape(tr("Report a translation issue")) + "</a>")
+        report.setToolTip(tr("Spotted a wrong or awkward translation? Please let "
+                             "us know — every report helps."))
         report.setTextFormat(Qt.RichText)
         report.setOpenExternalLinks(True)
-        report.setWordWrap(True)
-        report.setStyleSheet(f"color: {ui.FAINT}; background: transparent;"
-                             " font-size: 8pt; padding-top: 6px;")
+        report.setStyleSheet("background: transparent; font-size: 8pt;"
+                             " padding: 6px 4px 0 4px;")
         lay.addWidget(report)
+        self._update_nav_badges()
         return bar
+
+    def _update_nav_badges(self) -> None:
+        s = self._snap
+        if not s or not self._nav_items:
+            return
+        stopped = sum(1 for _l, _u, st in s.get("security", []) if st is False)
+        if s.get("secure_boot") is False:
+            stopped += 1
+        failed_checks = sum(1 for d in s.get("hardening", []) if not d["ok"])
+        exposed = sum(1 for p in s.get("ports", []) if p["exposed"] and p["proto"] == "tcp")
+        sys_issues = len(s.get("failed", [])) + sum(
+            1 for d in s.get("disks", []) if d["ok"] is False)
+        d = days_ago(s.get("last_upgrade"))
+        audit_fail = ((self._audit or {}).get("totals") or {}).get("fail", 0)
+        badges = {
+            "Security": (stopped, ui.BAD_RED),
+            "Hardening": (failed_checks, WARN_AMBER),
+            "Network": (exposed, WARN_AMBER),
+            "System": (sys_issues, ui.BAD_RED),
+            "Maintenance": (1 if d is not None and d >= UPDATE_STALE_DAYS else 0, WARN_AMBER),
+            "Audit": (audit_fail, ui.BAD_RED),
+        }
+        for label, item in self._nav_items.items():
+            n, tone = badges.get(label, (0, ui.DIM))
+            try:
+                item.set_badge(n, tone)
+            except RuntimeError:
+                pass
+
+    def _update_chrome(self) -> None:
+        self._update_nav_badges()
+        s = self._snap
+        if s and getattr(self, "_updated_lbl", None) is not None and s.get("taken"):
+            try:
+                self._updated_lbl.setText(tr("Updated {time}").format(
+                    time=time.strftime("%H:%M", time.localtime(s["taken"]))))
+            except RuntimeError:
+                pass
 
     def _nav_clicked(self, i: int) -> None:
         self._stack.setCurrentIndex(i)
@@ -880,25 +1713,49 @@ class ControlCenter(QWidget):
             self._refresh_meters(force=True)
 
     def _build_content(self) -> QWidget:
-        wrap = QFrame()
-        wrap.setStyleSheet("QFrame { background: transparent; }")
+        wrap = QWidget()
+        wrap.setStyleSheet("background: transparent;")
         outer = QVBoxLayout(wrap)
-        outer.setContentsMargins(30, 14, 30, 18)
+        outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(0)
 
-        bar = QHBoxLayout()
+        top = DragArea()
+        top.setFixedHeight(52)
+        bar = QHBoxLayout(top)
+        bar.setContentsMargins(PAGE_PAD, 10, 12, 0)
+        bar.setSpacing(8)
         bar.addStretch(1)
-        close = ui.CloseButton(30)
-        close.clicked.connect(self.close)
-        bar.addWidget(close)
-        outer.addLayout(bar)
+        self._updated_lbl = text_label("", 8.5, ui.FAINT)
+        bar.addWidget(self._updated_lbl)
+        bar.addSpacing(4)
+        self._refresh_btn = small_button(tr("Refresh"))
+        pm = icon_pm("arrows-clockwise", 14, ui.TEXT)
+        if not pm.isNull():
+            self._refresh_btn.setIcon(QIcon(pm))
+            self._refresh_btn.setIconSize(QSize(14, 14))
+        self._refresh_btn.setToolTip("F5")
+        self._refresh_btn.clicked.connect(self.refresh)
+        if self._collecting:
+            self._refresh_btn.setEnabled(False)
+            self._refresh_btn.setText(tr("Refreshing…"))
+        bar.addWidget(self._refresh_btn)
+        bar.addSpacing(10)
+        mn = WinButton("min", tr("Minimize"))
+        mn.clicked.connect(self.showMinimized)
+        self._max_btn = WinButton("max", tr("Maximize"))
+        self._max_btn.clicked.connect(
+            lambda: self.showNormal() if self.isMaximized() else self.showMaximized())
+        cl = WinButton("close", tr("Close"))
+        cl.clicked.connect(self.close)
+        for b in (mn, self._max_btn, cl):
+            bar.addWidget(b)
+        outer.addWidget(top)
 
         self._stack = QStackedWidget()
+        self._stack.setStyleSheet("QStackedWidget { background: transparent; }")
         outer.addWidget(self._stack, 1)
         self._build_pages()
-
-        outer.addSpacing(10)
-        outer.addLayout(self._build_footer())
+        self._update_chrome()
         return wrap
 
     def _build_pages(self) -> None:
@@ -912,49 +1769,61 @@ class ControlCenter(QWidget):
             w.deleteLater()
         self._meters = {}
         if self._snap is None:
-            for _ in NAV:
-                page, col = self._scroll_page()
-                col.addWidget(ui.heading(tr("Reading system status…")))
+            for _icon, label in NAV:
+                if label == "Audit":
+                    self._stack.addWidget(self._page_audit())
+                    continue
+                page, col = self._page(tr(NAV_TITLE.get(label, label)),
+                                       tr("Reading system status…"))
                 col.addStretch(1)
                 self._stack.addWidget(page)
         else:
             for build in (self._page_overview, self._page_maze, self._page_security,
                           self._page_privacy, self._page_network, self._page_ai,
                           self._page_hardening, self._page_system,
-                          self._page_maintenance):
+                          self._page_maintenance, self._page_audit):
                 try:
                     self._stack.addWidget(build())
                 except Exception as e:  # noqa: BLE001 — one bad probe ≠ dead app
-                    page, col = self._scroll_page()
-                    col.addWidget(ui.paragraph(tr("This page could not be shown: {err}")
-                                               .format(err=e)))
+                    page, col = self._page(tr("This page could not be shown: {err}")
+                                           .format(err=e))
                     col.addStretch(1)
                     self._stack.addWidget(page)
         self._stack.setCurrentIndex(min(idx, self._stack.count() - 1))
 
-    @staticmethod
-    def _scroll_page() -> tuple[QWidget, QVBoxLayout]:
+    def _page(self, title: str, subtitle: str = "") -> tuple[QWidget, PageBody]:
+        """A page: a fixed header (title, subtitle) over a scrolling column."""
+        page = QWidget()
+        page.setStyleSheet("background: transparent;")
+        v = QVBoxLayout(page)
+        v.setContentsMargins(0, 0, 0, 0)
+        v.setSpacing(0)
+
+        head = QWidget()
+        hl = QVBoxLayout(head)
+        hl.setContentsMargins(PAGE_PAD, 0, PAGE_PAD + 10, 18)
+        hl.setSpacing(4)
+        hl.addWidget(text_label(title, 19, ui.TEXT, QFont.DemiBold, wrap=True))
+        if subtitle:
+            hl.addWidget(text_label(subtitle, 10, ui.DIM, wrap=True))
+        v.addWidget(bounded(head))
+
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.NoFrame)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
-        scroll.setStyleSheet("""
-            QScrollArea { background: transparent; border: none; }
-            QScrollBar:vertical { background: transparent; width: 8px; margin: 2px; }
-            QScrollBar::handle:vertical { background: rgba(255,255,255,0.18);
-                                          border-radius: 4px; min-height: 32px; }
-            QScrollBar::handle:vertical:hover { background: rgba(255,255,255,0.32); }
-            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
-            QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: transparent; }
-        """)
+        scroll.setStyleSheet(SCROLL_CSS)
         inner = QWidget()
         inner.setStyleSheet("background: transparent;")
         col = QVBoxLayout(inner)
-        col.setContentsMargins(0, 0, 8, 0)
-        col.setSpacing(8)
-        scroll.setWidget(inner)
-        return scroll, col
+        col.setContentsMargins(PAGE_PAD, 0, PAGE_PAD, 28)
+        col.setSpacing(10)
+        scroll.setWidget(bounded(inner))
+        scroll.widget().setStyleSheet("background: transparent;")
+        scroll.viewport().setStyleSheet("background: transparent;")
+        v.addWidget(scroll, 1)
+        return page, PageBody(col)
 
     # -- pages ----------------------------------------------------------------
     def _attention(self) -> list[tuple[str, str, str]]:
@@ -967,7 +1836,8 @@ class ControlCenter(QWidget):
                               "Hardening", WARN_AMBER))
         if s["failed"]:
             items.append((tr("{n} failed service(s): {units}").format(
-                n=len(s["failed"]), units=", ".join(s["failed"][:3])),
+                n=len(s["failed"]),
+                units=", ".join(unit_display(u) for u in s["failed"][:3])),
                 "System", ui.BAD_RED))
         for disk in s["disks"]:
             if disk["ok"] is False:
@@ -983,80 +1853,214 @@ class ControlCenter(QWidget):
                 n=len(exposed)), "Network", WARN_AMBER))
         return items
 
+    @staticmethod
+    def _vpn_name(iface: str | None) -> str:
+        low = (iface or "").lower()
+        for key, name in (("mullvad", "Mullvad"), ("proton", "Proton VPN"),
+                          ("pvpn", "Proton VPN"), ("obscura", "Obscura"),
+                          ("nordlynx", "NordVPN"), ("ivpn", "IVPN")):
+            if key in low:
+                return name
+        return iface or ""
+
+    def _protection_tiles(self) -> list[tuple]:
+        """(icon, title, value, tone, page) for the Overview grid."""
+        s = self._snap
+        sec = s["security"]
+        running = sum(1 for _, _, st in sec if st is True)
+        units = {u: st for _l, u, st in sec}
+        fw = units.get("firewalld.service")
+        vpn_on, vpn_if = s["vpn"]
+        dns = s["dns"]
+        leak = dns.get("leak")
+        tor, mac, sb, enc = s["tor"], s["mac"], s["secure_boot"], s.get("encrypted")
+
+        def onoff(v, on=tr("On"), off=tr("Off")):
+            return (on, ui.OK_GREEN) if v else (
+                (off, ui.BAD_RED) if v is False else (tr("Not available"), ui.UNK_GRAY))
+        tiles = [
+            ("shield-check", tr("Security services"), f"{running} / {len(sec)}",
+             ui.OK_GREEN if running == len(sec) else
+             (ui.BAD_RED if running == 0 else WARN_AMBER), "Security"),
+            ("wall", tr("Firewall"), *onoff(fw, tr("Running"), tr("Stopped")), "Security"),
+            ("lock-simple", tr("VPN"), self._vpn_name(vpn_if) if vpn_on else tr("Off"),
+             ui.OK_GREEN if vpn_on else ui.UNK_GRAY, "Network"),
+            ("globe-hemisphere-west", "DNS",
+             tr("Through VPN") if leak is False else tr("Leak") if leak else
+             (", ".join(dns.get("servers", [])[:1]) or tr("Unknown")),
+             ui.OK_GREEN if leak is False else ui.BAD_RED if leak else ui.UNK_GRAY,
+             "Network"),
+            ("eye-slash", "Tor", *onoff(tor, tr("Running"), tr("Stopped")), "Privacy"),
+            ("fingerprint", tr("MAC randomisation"), *onoff(mac, tr("Enabled"),
+                                                            tr("Disabled")), "Privacy"),
+            ("seal-check", "Secure Boot", *onoff(sb, tr("Enabled"), tr("Disabled")),
+             "Security"),
+            ("hard-drives", tr("Disk encryption"),
+             *onoff(enc, tr("Encrypted"), tr("Not encrypted")), "System"),
+        ]
+        if not vpn_on:
+            tiles[2] = tiles[2][:3] + (ui.UNK_GRAY, "Network")
+        return tiles
+
     def _page_overview(self) -> QWidget:
         s = self._snap
-        page, col = self._scroll_page()
-        col.addWidget(ui.heading(tr("Overview")))
-        col.addWidget(ui.paragraph(tr("A live snapshot of your Maze system.")))
-        col.addSpacing(4)
+        page, col = self._page(tr("Overview"), tr("A live snapshot of your Maze system."))
 
+        items = self._attention()
+        d = days_ago(s["last_upgrade"])
+        if not items:
+            tone, title = ui.OK_GREEN, tr("Your system is protected")
+        else:
+            tone = ui.BAD_RED if any(t == ui.BAD_RED for _x, _p, t in items) else WARN_AMBER
+            title = tr("{n} item(s) need attention").format(n=len(items))
+
+        # hero
+        hero, hl = card()
+        hl.setContentsMargins(20, 16, 20, 16)
+        row = QHBoxLayout()
+        row.setSpacing(16)
+        row.addWidget(status_badge("shield-check" if not items else "shield-warning",
+                                   tone, 46), 0, Qt.AlignVCenter)
+        tcol = QVBoxLayout()
+        tcol.setSpacing(8)
+        tcol.addStretch(1)
+        tcol.addWidget(text_label(title, 14.5, ui.TEXT, QFont.DemiBold))
+        chips = QHBoxLayout()
+        chips.setSpacing(8)
+        chips.addWidget(ui.chip(f"{tr('Last update')}  {ago_text(s['last_upgrade'])}",
+                                ui.UNK_GRAY if d is None else
+                                (ui.OK_GREEN if d < UPDATE_STALE_DAYS else WARN_AMBER)))
+        sn = s["snapshots"]
+        if sn.get("installed"):
+            act = sn["configured"] and sn["snap_pac"]
+            chips.addWidget(ui.chip(f"{tr('Snapshots')}  {tr('Active') if act else tr('Not set up')}",
+                                    ui.OK_GREEN if act else WARN_AMBER))
+        if self._audit and self._audit.get("totals"):
+            t = self._audit["totals"]
+            chips.addWidget(ui.chip(
+                f"{tr('Audit')}  {ago_text(self._audit.get('time'))}",
+                ui.BAD_RED if t.get("fail") else (WARN_AMBER if t.get("warn") else ui.OK_GREEN)))
+        chips.addStretch(1)
+        tcol.addLayout(chips)
+        tcol.addStretch(1)
+        row.addLayout(tcol, 1)
+        ring = QHBoxLayout()
+        ring.setSpacing(12)
+        cap = QVBoxLayout()
+        cap.setSpacing(0)
+        cap.addStretch(1)
+        c1 = text_label(tr("Hardening score"), 9, ui.DIM, QFont.Medium)
+        c1.setAlignment(Qt.AlignRight)
+        cap.addWidget(c1)
+        passed = sum(1 for x in s["hardening"] if x["ok"])
+        c2 = text_label(tr("{passed} of {total} checks passed").format(
+            passed=passed, total=len(s["hardening"])), 8.5, ui.FAINT)
+        c2.setAlignment(Qt.AlignRight)
+        cap.addWidget(c2)
+        cap.addStretch(1)
+        ring.addLayout(cap)
+        ring.addWidget(ScoreRing(s["score"], score_tone(s["score"]), 64))
+        ring_box = QWidget()
+        ring_box.setLayout(ring)
+        ring_box.setCursor(Qt.PointingHandCursor)
+        ring_box.mousePressEvent = lambda _e: self._go("Hardening")
+        row.addWidget(ring_box, 0, Qt.AlignVCenter)
+        hl.addLayout(row)
+        col.addWidget(hero)
+
+        # live meters
         meters = QHBoxLayout()
         meters.setSpacing(12)
         keys = [("cpu", "cpu", tr("CPU")), ("mem", "memory", tr("Memory")),
-                ("disk", "drive-harddisk-root", tr("Disk"))]
+                ("disk", "hard-drive", tr("Disk"))]
         if s.get("gpu_meter"):
-            keys.append(("gpu", "video-display", tr("GPU")))
+            keys.append(("gpu", "graphics-card", tr("GPU")))
         for key, icon, label in keys:
-            mw = ui.Meter(icon, label)
+            mw = MeterTile(icon, label, self._meter_hist.setdefault(key, deque(maxlen=60)))
             self._meters[key] = mw
             meters.addWidget(mw)
         col.addLayout(meters)
-        col.addSpacing(10)
 
-        sec = s["security"]
-        running = sum(1 for _, _, st in sec if st is True)
-        total = len(sec)
-        sec_tone = ui.OK_GREEN if running == total else (
-            ui.BAD_RED if running == 0 else WARN_AMBER)
-        vpn_on = s["vpn"][0]
-        d = days_ago(s["last_upgrade"])
+        # protection grid
+        col.addWidget(section(tr("Protection")))
         grid = QGridLayout()
         grid.setSpacing(12)
-        grid.addWidget(summary_card("security-high", tr("Security services"),
-                                    f"{running}/{total}", sec_tone), 0, 0)
-        grid.addWidget(summary_card("lock", tr("Hardening score"),
-                                    f"{s['score']}%", score_tone(s["score"])), 0, 1)
-        grid.addWidget(summary_card("network-vpn", tr("VPN"),
-                                    tr("On") if vpn_on else tr("Off"),
-                                    ui.OK_GREEN if vpn_on else ui.UNK_GRAY), 0, 2)
-        grid.addWidget(summary_card(
-            "system-software-update", tr("Last update"), ago_text(s["last_upgrade"]),
-            ui.UNK_GRAY if d is None else
-            (ui.OK_GREEN if d < UPDATE_STALE_DAYS else WARN_AMBER)), 0, 3)
+        for n, (icon, name, value, t, target) in enumerate(self._protection_tiles()):
+            grid.addWidget(StatusTile(icon, name, value, t,
+                                      lambda p=target: self._go(p)), n // 4, n % 4)
+        for c in range(4):
+            grid.setColumnStretch(c, 1)
         col.addLayout(grid)
-        col.addSpacing(8)
 
-        col.addWidget(section(tr("Needs attention")))
-        items = self._attention()
+        # attention + quick actions | this computer
+        cols = QHBoxLayout()
+        cols.setSpacing(16)
+        left_l = QVBoxLayout()
+        left_l.setSpacing(10)
+        left = PageBody(left_l)
+        left.addWidget(section(tr("Needs attention")))
         if not items:
-            col.addWidget(action_row(tr("Everything looks good"), True))
-        for text, target, tone in items[:6]:
+            left.addWidget(action_row(tr("Everything looks good"), True,
+                                      icon="check-circle"))
+        for text, target, t in items[:6]:
             b = small_button(tr("View"))
-            b.clicked.connect(lambda _=False, t=target: self._go(t))
-            col.addWidget(action_row(text, False, buttons=(b,), color=tone))
+            b.clicked.connect(lambda _=False, p=target: self._go(p))
+            left.addWidget(action_row(text, False, buttons=(b,), color=t))
         if len(items) > 6:
-            col.addWidget(ui.paragraph(tr("…and {n} more.").format(n=len(items) - 6)))
+            left.addWidget(note(tr("…and {n} more.").format(n=len(items) - 6)))
+        left.addWidget(section(tr("Quick actions")))
+        if sn.get("configured"):
+            b = small_button(tr("Take snapshot now"))
+            b.clicked.connect(self._take_snapshot)
+            left.addWidget(action_row(tr("Manual snapshot"),
+                                      detail=tr("Asks for the administrator password."),
+                                      buttons=(b,), icon="camera"))
+        if shutil.which("checkupdates"):
+            b = small_button(tr("Check now"))
+            b.clicked.connect(lambda: (self._go("Maintenance"), self._check_updates()))
+            left.addWidget(action_row(tr("Check for updates"),
+                                      detail=tr("Asks the Maze mirrors; nothing else is sent."),
+                                      buttons=(b,), icon="download-simple"))
+        if shutil.which("maze-audit"):
+            b = small_button(tr("Run audit"))
+            b.clicked.connect(lambda: (self._go("Audit"), self._audit_start()))
+            left.addWidget(action_row(tr("Audit"), detail=tr(
+                "Checks the installed system against what Maze should have set up. "
+                "Read-only."), buttons=(b,), icon="list-checks"))
+        if os.path.exists("/usr/bin/maze-guard"):
+            left.addWidget(action_row("Maze Guard", detail=tr(
+                "Network security monitor: MITM, rogue devices, firewall."),
+                buttons=(self._open_button("/usr/bin/maze-guard"),),
+                icon="shield-checkered"))
+        left.addStretch(1)
 
+        right_l = QVBoxLayout()
+        right_l.setSpacing(10)
+        right = PageBody(right_l)
+        right.addWidget(section(tr("This computer")))
+        for icon, value in s["facts"]:
+            right.addWidget(action_row(value, icon=icon))
+        up = s.get("uptime")
+        if up:
+            dd, rem = divmod(int(up), 86400)
+            hh, rem = divmod(rem, 3600)
+            span = (f"{dd}d {hh}h" if dd else f"{hh}h {rem // 60}m")
+            right.addWidget(action_row(f"{tr('Uptime')}  {span}", icon="clock"))
+        right.addStretch(1)
+        cols.addLayout(left_l, 3)
+        cols.addLayout(right_l, 2)
         col.addSpacing(6)
-        col.addWidget(section(tr("Hardware & system")))
-        facts = QGridLayout()
-        facts.setSpacing(8)
-        for n, (icon, value) in enumerate(s["facts"]):
-            facts.addWidget(ui.icon_pill(icon, value), n // 2, n % 2)
-        facts.setColumnStretch(0, 1)
-        facts.setColumnStretch(1, 1)
-        col.addLayout(facts)
+        col.addLayout(cols)
         col.addStretch(1)
         return page
 
     def _page_maze(self) -> QWidget:
         s = self._snap
-        page, col = self._scroll_page()
-        col.addWidget(ui.heading(tr("Maze components")))
-        col.addWidget(ui.paragraph(tr(
+        page, col = self._page(
+            tr("Maze components"),
+            tr(
             "Maze's own security and privacy tools: their state, version and a "
-            "shortcut to each.")))
-        col.addSpacing(2)
+            "shortcut to each."))
         vers = s["versions"]
         for name, pkg, unit, app, blurb in COMPONENTS:
             have_app = bool(app and os.path.exists(app))
@@ -1087,18 +2091,18 @@ class ControlCenter(QWidget):
             if have_app:
                 buttons.append(self._open_button(app))
             title = f"{name}  {ver}" if ver else name
-            col.addWidget(action_row(title, state, status, tr(blurb), tuple(buttons)))
+            col.addWidget(action_row(title, state, status, tr(blurb), tuple(buttons),
+                                     icon=ROW_ICONS.get(name, "package")))
         col.addStretch(1)
         return page
 
     def _page_security(self) -> QWidget:
         s = self._snap
-        page, col = self._scroll_page()
-        col.addWidget(ui.heading(tr("Security")))
-        col.addWidget(ui.paragraph(tr(
+        page, col = self._page(
+            tr("Security"),
+            tr(
             "Live state of the defensive services. Starting or stopping one asks "
-            "for your password where the system policy requires it.")))
-        col.addSpacing(2)
+            "for your password where the system policy requires it."))
         stopped: list[str] = []
         for label, unit, state in s["security"]:
             if state is False:
@@ -1107,15 +2111,18 @@ class ControlCenter(QWidget):
                 label, state,
                 tr("Running") if state is True else tr("Stopped") if state is False
                 else tr("Not available"),
-                buttons=self._unit_buttons(label, unit, state)))
+                buttons=self._unit_buttons(label, unit, state),
+                icon=ROW_ICONS.get(label, "shield")))
         sb = s["secure_boot"]
         col.addWidget(action_row(
             "Secure Boot", sb,
-            tr("Enabled") if sb else tr("Disabled") if sb is False else tr("Not available")))
+            tr("Enabled") if sb else tr("Disabled") if sb is False else tr("Not available"),
+            icon="seal-check"))
         if s["sb_chain"] is not None:
             col.addWidget(action_row(tr("Secure Boot chain validly signed"),
                                      s["sb_chain"],
-                                     tr("Pass") if s["sb_chain"] else tr("Fail")))
+                                     tr("Pass") if s["sb_chain"] else tr("Fail"),
+                                     icon="lock-key"))
         col.addSpacing(6)
         if stopped:
             b = small_button(tr("Start and enable all"), "primary")
@@ -1126,25 +2133,26 @@ class ControlCenter(QWidget):
         if shutil.which("firewall-config"):
             col.addWidget(action_row(tr("Firewall settings"),
                                      detail=tr("Zones, ports and services of firewalld."),
-                                     buttons=(self._open_button("firewall-config"),)))
+                                     buttons=(self._open_button("firewall-config"),),
+                                     icon="wall"))
         col.addStretch(1)
         return page
 
     def _page_privacy(self) -> QWidget:
         s = self._snap
-        page, col = self._scroll_page()
-        col.addWidget(ui.heading(tr("Privacy")))
-        col.addWidget(ui.paragraph(tr(
+        page, col = self._page(
+            tr("Privacy"),
+            tr(
             "Anonymity controls. MAC randomisation hides your hardware identity; "
-            "Tor routes traffic anonymously.")))
-        col.addSpacing(2)
+            "Tor routes traffic anonymously."))
         mac = s["mac"]
         detail = (tr("The network sees a randomised address.") if mac else
                   tr("The network sees this device's real hardware address."))
         if not mac and s["mac_config"]:
             detail += " " + tr("NetworkManager is set to randomise; reconnect to apply.")
         col.addWidget(action_row(tr("MAC randomisation"), mac,
-                                 tr("Enabled") if mac else tr("Disabled"), detail))
+                                 tr("Enabled") if mac else tr("Disabled"), detail,
+                                 icon="fingerprint"))
 
         cl = s["cloak"]
         cloak_unit = s["units"].get("maze-cloak.service", {})
@@ -1172,7 +2180,7 @@ class ControlCenter(QWidget):
             col.addWidget(action_row(
                 "Maze Cloak", running,
                 tr("Running") if running else tr("Stopped"), " · ".join(parts),
-                tuple(btns)))
+                tuple(btns), icon="detective"))
 
         tor = s["tor"]
         tor_btns = ()
@@ -1182,7 +2190,8 @@ class ControlCenter(QWidget):
             tor_btns = (b,)
         col.addWidget(action_row(tr("Tor service"), tor,
                                  tr("Running") if tor else tr("Stopped") if tor is False
-                                 else tr("Not available"), buttons=tor_btns))
+                                 else tr("Not available"), buttons=tor_btns,
+                                 icon="eye-slash"))
 
         ks = s["killswitch"]
         if ks:
@@ -1190,21 +2199,26 @@ class ControlCenter(QWidget):
             col.addWidget(section(tr("Hardware kill switches")))
             names = {"camera": tr("Camera"), "microphone": tr("Microphone"),
                      "bluetooth": "Bluetooth", "wifi": "Wi-Fi", "usb": "USB"}
+            ks_icons = {"camera": "camera", "microphone": "microphone",
+                        "bluetooth": "bluetooth", "wifi": "wifi-high", "usb": "usb"}
             for dev, st in ks.items():
                 if st == "none":
                     col.addWidget(action_row(names.get(dev, dev), None,
-                                             tr("Not present")))
+                                             tr("Not present"),
+                                             icon=ks_icons.get(dev, "plug")))
                 else:
                     # "on" = the device is allowed; "off" = cut by the switch.
                     col.addWidget(action_row(
                         names.get(dev, dev), st == "off",
                         tr("Blocked") if st == "off" else tr("Allowed"),
-                        color=ui.OK_GREEN if st == "off" else ui.DIM))
+                        color=ui.OK_GREEN if st == "off" else ui.DIM,
+                        icon=ks_icons.get(dev, "plug")))
             if os.path.exists("/usr/local/bin/maze-hardware"):
                 col.addWidget(action_row(
                     tr("Change kill switches"),
                     detail=tr("Block or allow devices in Maze Hardware."),
-                    buttons=(self._open_button("/usr/local/bin/maze-hardware"),)))
+                    buttons=(self._open_button("/usr/local/bin/maze-hardware"),),
+                    icon="toggle-right"))
 
         col.addSpacing(6)
         # BlackArch is an OPT-IN pentest repository — not installed by default.
@@ -1216,19 +2230,19 @@ class ControlCenter(QWidget):
 
     def _page_network(self) -> QWidget:
         s = self._snap
-        page, col = self._scroll_page()
-        col.addWidget(ui.heading(tr("Network")))
-        col.addWidget(ui.paragraph(tr(
+        page, col = self._page(
+            tr("Network"),
+            tr(
             "Your connection and anonymity at a glance. Every check is local — "
-            "Maze never contacts an external service to gather this.")))
-        col.addSpacing(2)
+            "Maze never contacts an external service to gather this."))
         for label, value, good in s["network"]:
-            col.addWidget(ui.info_row(label, value, good))
+            col.addWidget(kv_row(label, value, good))
         col.addSpacing(6)
         for app, label in (("mullvad-vpn", "Mullvad VPN"), ("protonvpn-app", "Proton VPN"),
                            ("torbrowser-launcher", "Tor Browser")):
             if shutil.which(app):
-                col.addWidget(action_row(label, buttons=(self._open_button(app),)))
+                col.addWidget(action_row(label, buttons=(self._open_button(app),),
+                                         icon="browser" if "tor" in app else "lock-simple"))
 
         col.addSpacing(6)
         col.addWidget(section(tr("Listening services")))
@@ -1245,7 +2259,7 @@ class ControlCenter(QWidget):
                 f"{p['proto'].upper()} {p['port']} — {who}", False, "", where,
                 color=WARN_AMBER))
         if len(exposed) > 12:
-            col.addWidget(ui.paragraph(tr("…and {n} more.").format(n=len(exposed) - 12)))
+            col.addWidget(note(tr("…and {n} more.").format(n=len(exposed) - 12)))
         if local:
             lb = small_button(tr("Show"))
             lb.clicked.connect(lambda: self._dialog(
@@ -1260,27 +2274,27 @@ class ControlCenter(QWidget):
         sshd = maze_status._state_of(s["units"].get("sshd.service"))
         if sshd is not None:
             col.addWidget(action_row(tr("SSH server"), not sshd,
-                                     tr("Running") if sshd else tr("Off")))
-            col.addWidget(ui.paragraph(tr(
+                                     tr("Running") if sshd else tr("Off"),
+                                     icon="terminal-window"))
+            col.addWidget(note(tr(
                 "SSH server is OFF by default (an installed desktop should not expose "
                 "one). Enable it only if you need to reach this machine remotely.")))
             # Exposing a login service is a deliberate act: a command to copy.
             if sshd:
-                col.addWidget(ui.CommandRow("Disable SSH server",
+                col.addWidget(command_row("Disable SSH server",
                                             "sudo systemctl disable --now sshd"))
             else:
-                col.addWidget(ui.CommandRow("Enable SSH server",
+                col.addWidget(command_row("Enable SSH server",
                                             "sudo systemctl enable --now sshd"))
         col.addStretch(1)
         return page
 
     def _page_ai(self) -> QWidget:
         s = self._snap
-        page, col = self._scroll_page()
-        col.addWidget(ui.heading(tr("Artificial Intelligence")))
-        col.addWidget(ui.paragraph(tr(
-            "Run large language models locally and offline with Ollama.")))
-        col.addSpacing(2)
+        page, col = self._page(
+            tr("Artificial Intelligence"),
+            tr(
+            "Run large language models locally and offline with Ollama."))
         ol = s["ollama"]
         ol_btns = ()
         if ol is False:
@@ -1289,21 +2303,21 @@ class ControlCenter(QWidget):
             ol_btns = (b,)
         col.addWidget(action_row(tr("Ollama service"), ol,
                                  tr("Running") if ol else tr("Stopped") if ol is False
-                                 else tr("Not available"), buttons=ol_btns))
+                                 else tr("Not available"), buttons=ol_btns, icon="robot"))
         if "maze-ai" in s["versions"] or os.path.exists("/usr/bin/maze-ai"):
             col.addWidget(action_row(
                 f"Maze AI  {s['versions'].get('maze-ai', '')}".strip(),
                 True if ol else None, tr("Installed"),
                 tr("Maze's local assistant, powered by Ollama."),
-                (self._open_button("/usr/bin/maze-ai"),)))
+                (self._open_button("/usr/bin/maze-ai"),), icon="sparkle"))
         models = s["models"]
         if models:
             col.addSpacing(4)
             col.addWidget(section(tr("Installed models ({n})").format(n=len(models))))
             for name in models:
-                col.addWidget(ui.status_row(name, True, on_text="Ready"))
+                col.addWidget(action_row(name, True, tr("Ready"), icon="cube"))
         elif models is not None:
-            col.addWidget(ui.paragraph(tr("No models installed yet.")))
+            col.addWidget(note(tr("No models installed yet.")))
         col.addSpacing(6)
         self._command_row(col, "Pull a model", "ollama pull llama3.2")
         self._command_row(col, "Chat with a model", "ollama run llama3.2")
@@ -1329,58 +2343,51 @@ class ControlCenter(QWidget):
 
     def _page_hardening(self) -> QWidget:
         s = self._snap
-        page, col = self._scroll_page()
-        col.addWidget(ui.heading(tr("Hardening")))
-        col.addWidget(ui.paragraph(tr(
+        page, col = self._page(
+            tr("Hardening"),
+            tr(
             "How locked down this system is right now, scored across Maze's "
-            "core defences.")))
-        col.addSpacing(2)
+            "core defences."))
         checks = s["hardening"]
         score = s["score"]
         passed = sum(1 for d in checks if d["ok"])
-        banner = QFrame()
-        banner.setFixedHeight(72)
-        banner.setStyleSheet(f"QFrame {{ background: {ui.PILL_BG}; border-radius: 14px; }}")
-        bl = QHBoxLayout(banner)
-        bl.setContentsMargins(20, 14, 20, 14)
-        bl.setSpacing(16)
-        big = ui.plain_label(f"{score}%")
-        big.setStyleSheet(f"color: {score_tone(score)}; background: transparent;")
-        big.setFont(QFont("Sans Serif", 30, QFont.Bold))
-        bl.addWidget(big)
+        banner, bl0 = card()
+        bl0.setContentsMargins(22, 18, 22, 18)
+        bl = QHBoxLayout()
+        bl.setSpacing(20)
+        bl.addWidget(ScoreRing(score, score_tone(score), 84))
         txtcol = QVBoxLayout()
-        txtcol.setSpacing(2)
-        t1 = ui.plain_label(tr("Security score"))
-        t1.setStyleSheet(f"color: {ui.TEXT}; background: transparent;")
-        t1.setFont(QFont("Sans Serif", 12, QFont.Bold))
-        t2 = ui.plain_label(tr("{passed} of {total} checks passed").format(
-            passed=passed, total=len(checks)))
-        t2.setStyleSheet(f"color: {ui.DIM}; background: transparent;")
-        t2.setFont(QFont("Sans Serif", 10))
-        txtcol.addWidget(t1)
-        txtcol.addWidget(t2)
-        bl.addLayout(txtcol)
-        bl.addStretch(1)
+        txtcol.setSpacing(4)
+        txtcol.addStretch(1)
+        txtcol.addWidget(text_label(tr("Security score"), 14, ui.TEXT, QFont.DemiBold))
+        txtcol.addWidget(text_label(tr("{passed} of {total} checks passed").format(
+            passed=passed, total=len(checks)), 10, ui.DIM))
+        txtcol.addStretch(1)
+        bl.addLayout(txtcol, 1)
+        bl0.addLayout(bl)
         col.addWidget(banner)
-        col.addSpacing(4)
 
         # Failed checks first, each with why it matters and how to fix it.
-        for d in sorted(checks, key=lambda x: x["ok"]):
-            col.addWidget(action_row(
-                d["label"], d["ok"], tr("Pass") if d["ok"] else tr("Fail"),
-                d["why"] if not d["ok"] else "",
-                () if d["ok"] else self._fix_buttons(d)))
+        failed = [d for d in checks if not d["ok"]]
+        if failed:
+            col.addWidget(section(tr("Needs attention")))
+            for d in failed:
+                col.addWidget(action_row(d["label"], False, tr("Fail"), d["why"],
+                                         self._fix_buttons(d)))
+        col.addWidget(section(tr("Passed")))
+        for d in checks:
+            if d["ok"]:
+                col.addWidget(action_row(d["label"], True, tr("Pass")))
         col.addStretch(1)
         return page
 
     def _page_system(self) -> QWidget:
         s = self._snap
-        page, col = self._scroll_page()
-        col.addWidget(ui.heading(tr("System health")))
-        col.addWidget(ui.paragraph(tr(
+        page, col = self._page(
+            tr("System health"),
+            tr(
             "Services, the journal, drives and battery — read without "
-            "administrator rights.")))
-        col.addSpacing(2)
+            "administrator rights."))
 
         failed = s["failed"]
         if failed:
@@ -1392,9 +2399,11 @@ class ControlCenter(QWidget):
                     unit, "systemctl",
                     (["--user"] if user else []) + ["status", "--no-pager", "-l",
                                                     "--", unit]))
-                col.addWidget(action_row(u, False, tr("Failed"), buttons=(b,)))
+                col.addWidget(action_row(unit_display(u), False, tr("Failed"),
+                                         detail=unit, buttons=(b,), icon="warning-circle"))
         else:
-            col.addWidget(action_row(tr("No failed services"), True))
+            col.addWidget(action_row(tr("No failed services"), True, tr("Pass"),
+                                     icon="check-circle"))
 
         n, lines, hidden = s["boot_errors"]
         hidden_note = tr("{n} known harmless messages hidden.").format(n=hidden) \
@@ -1412,7 +2421,7 @@ class ControlCenter(QWidget):
         sub = "  ".join(x for x in (scope, hidden_note) if x)
         col.addWidget(action_row(
             tr("Errors in this boot's journal"),
-            True if n == 0 else None, str(n), sub, (jb,) if n else ()))
+            True if n == 0 else None, str(n), sub, (jb,) if n else (), icon="notebook"))
 
         if s["disks"]:
             col.addSpacing(6)
@@ -1428,7 +2437,7 @@ class ControlCenter(QWidget):
                 col.addWidget(action_row(
                     d["model"], d["ok"],
                     tr("Healthy") if d["ok"] else tr("Failing") if d["ok"] is False
-                    else tr("Unknown"), " · ".join(bits)))
+                    else tr("Unknown"), " · ".join(bits), icon="hard-drive"))
         if s["batteries"]:
             col.addSpacing(6)
             col.addWidget(section(tr("Battery")))
@@ -1445,7 +2454,8 @@ class ControlCenter(QWidget):
                     b["name"], None if h is None else h >= 70,
                     tr("Health {p}%").format(p=h) if h is not None else tr("Unknown"),
                     " · ".join(bits),
-                    color=None if h is None or h >= 80 or h < 70 else WARN_AMBER))
+                    color=None if h is None or h >= 80 or h < 70 else WARN_AMBER,
+                    icon="battery-high"))
 
         col.addSpacing(6)
         col.addWidget(section(tr("Diagnostics")))
@@ -1459,32 +2469,214 @@ class ControlCenter(QWidget):
             col.addWidget(action_row(
                 "maze-doctor", detail=tr("Full read-only health check; prints the "
                                          "command that fixes each finding."),
-                buttons=(b1, b2)))
+                buttons=(b1, b2), icon="stethoscope"))
         if shutil.which("maze-audit"):
-            b3 = small_button(tr("Run as administrator"), "primary")
-            b3.clicked.connect(lambda: self._dialog(
-                "maze-audit", "pkexec", [shutil.which("maze-audit"), "--no-color"]))
+            b3 = small_button(tr("Open"), "primary")
+            b3.clicked.connect(lambda: self._go("Audit"))
             col.addWidget(action_row(
                 "maze-audit", detail=tr("Checks the installed system against what "
                                         "Maze should have set up. Read-only."),
-                buttons=(b3,)))
+                buttons=(b3,), icon="list-checks"))
         col.addStretch(1)
         return page
 
+    # -- audit --------------------------------------------------------------
+    def _audit_start(self) -> None:
+        exe = shutil.which("maze-audit")
+        if not exe or self._audit_proc is not None:
+            return
+        proc = QProcess(self)
+        proc.setProcessChannelMode(QProcess.MergedChannels)
+        self._audit_proc = proc
+        self._audit_buf = ""
+        self._audit_step = ""
+        self._audit_msg = ""
+        proc.readyReadStandardOutput.connect(self._audit_read)
+        proc.finished.connect(self._audit_finished)
+        proc.errorOccurred.connect(self._audit_error)
+        # pkexec with a fixed command line: polkit's agent asks for the
+        # administrator (sudo) password; nothing runs as root in this process.
+        proc.start("pkexec", [exe, "--deep", "--no-color"])
+        self._rebuild_audit_page()
+
+    def _audit_read(self) -> None:
+        proc = self._audit_proc
+        if proc is None:
+            return
+        chunk = bytes(proc.readAllStandardOutput()).decode(errors="replace")
+        self._audit_buf += chunk
+        for line in _ANSI.sub("", chunk).splitlines():
+            m = _AUDIT_SECTION.match(line.strip())
+            if m and m.group(1):
+                self._audit_step = tr("Step {n} of {total}: {name}").format(
+                    n=m.group(1), total=AUDIT_SECTIONS, name=m.group(2))
+            elif m and m.group(2) == "Summary":
+                self._audit_step = tr("Writing the summary…")
+        if self._audit_progress is not None and self._audit_step:
+            try:
+                self._audit_progress.setText(self._audit_step)
+            except RuntimeError:  # label deleted by a page rebuild
+                self._audit_progress = None
+
+    def _audit_finished(self, code: int, _status) -> None:
+        proc = self._audit_proc
+        if proc is not None:
+            self._audit_read()
+            proc.deleteLater()
+        self._audit_proc = None
+        result = parse_audit(self._audit_buf)
+        if result["totals"] is None:
+            # No summary: pkexec was dismissed/refused (126/127) or the audit
+            # could not run (2). Keep the previous result on screen.
+            if code in (126, 127):
+                self._audit_msg = tr("Cancelled or not authorised.")
+            else:
+                tail = "\n".join(_ANSI.sub("", self._audit_buf).strip().splitlines()[-3:])
+                self._audit_msg = (tr("The audit could not run.") +
+                                   (f"\n{tail}" if tail else ""))
+        else:
+            result["time"] = time.time()
+            result["log"] = _ANSI.sub("", self._audit_buf)
+            self._audit = result
+            save_audit_cache({k: v for k, v in result.items() if k != "log"})
+            if self._tray is not None and not self.isVisible():
+                t = result["totals"]
+                self._tray.showMessage(
+                    "Maze Control Center",
+                    tr("Audit finished: {fail} failures, {warn} warnings.").format(
+                        fail=t["fail"], warn=t["warn"]),
+                    QSystemTrayIcon.Information, 6000)
+        self._audit_buf = ""
+        self._rebuild_audit_page()
+
+    def _audit_error(self, err) -> None:
+        if err == QProcess.FailedToStart:
+            self._audit_proc = None
+            self._audit_msg = tr("Could not start the command.")
+            self._rebuild_audit_page()
+
+    def _rebuild_audit_page(self) -> None:
+        i = PAGE["Audit"]
+        if self._stack.count() <= i:
+            return
+        current = self._stack.currentIndex()
+        old = self._stack.widget(i)
+        self._stack.insertWidget(i, self._page_audit())
+        self._stack.removeWidget(old)
+        old.deleteLater()
+        self._stack.setCurrentIndex(current)
+        self._update_nav_badges()
+
+    def _audit_finding_row(self, f: dict) -> QFrame:
+        fail = f["level"] == "FAIL"
+        detail = f["section"]
+        if f["details"]:
+            detail += "\n" + "\n".join(f["details"])
+        return action_row(f["text"], False, tr("Fail") if fail else tr("Warning"),
+                          detail, color=ui.BAD_RED if fail else WARN_AMBER)
+
+    def _page_audit(self) -> QWidget:
+        page, col = self._page(
+            tr("Audit"),
+            tr(
+            "Checks the installed system against what Maze should have set up: "
+            "boot chain, Secure Boot, encryption, services, packages and "
+            "hardening. Read-only — it never changes anything. It asks for your "
+            "administrator password and takes a few minutes."))
+
+        if not shutil.which("maze-audit"):
+            col.addWidget(action_row(tr("maze-audit is not installed."), None))
+            col.addStretch(1)
+            return page
+
+        running = self._audit_proc is not None
+        run = small_button(tr("Running…") if running else tr("Run audit"), "primary")
+        run.setEnabled(not running)
+        run.clicked.connect(self._audit_start)
+        last = self._audit
+        if running:
+            status = self._audit_step or tr("Waiting for the password…")
+        elif last:
+            status = tr("Last run: {when}").format(when=ago_text(last.get("time")))
+        else:
+            status = tr("Not run yet")
+        row = action_row("maze-audit --deep",
+                         detail=status, buttons=(run,), icon="list-checks")
+        if running:
+            # The detail label is the progress line; keep a handle to update it.
+            labels = [w for w in row.findChildren(QLabel) if w.text() == status]
+            self._audit_progress = labels[0] if labels else None
+        else:
+            self._audit_progress = None
+        col.addWidget(row)
+        if self._audit_msg:
+            col.addWidget(action_row(self._audit_msg, None, color=WARN_AMBER))
+
+        if not last:
+            col.addStretch(1)
+            return page
+
+        t = last.get("totals") or {}
+        grid = QGridLayout()
+        grid.setSpacing(12)
+        grid.addWidget(stat_tile("x-circle", tr("Failures"), str(t.get("fail", 0)),
+                                 ui.BAD_RED if t.get("fail") else ui.OK_GREEN), 0, 0)
+        grid.addWidget(stat_tile("warning", tr("Warnings"), str(t.get("warn", 0)),
+                                 WARN_AMBER if t.get("warn") else ui.OK_GREEN), 0, 1)
+        grid.addWidget(stat_tile("check-circle", tr("Passed"), str(t.get("pass", 0)),
+                                 ui.OK_GREEN), 0, 2)
+        col.addSpacing(4)
+        col.addLayout(grid)
+        col.addSpacing(6)
+
+        findings = last.get("findings") or []
+        fails = [f for f in findings if f["level"] == "FAIL"]
+        warns = [f for f in findings if f["level"] == "WARN"]
+        if not findings:
+            col.addWidget(action_row(tr("No failures or warnings"), True))
+        if fails:
+            col.addWidget(section(tr("Failures")))
+            for f in fails:
+                col.addWidget(self._audit_finding_row(f))
+        if warns:
+            col.addSpacing(4)
+            col.addWidget(section(tr("Warnings")))
+            for f in warns:
+                col.addWidget(self._audit_finding_row(f))
+
+        if last.get("log") or last.get("report"):
+            col.addSpacing(4)
+            btns = []
+            if last.get("log"):
+                full = small_button(tr("Show full report"))
+                full.clicked.connect(lambda: self._show_text(
+                    "maze-audit", last["log"], last.get("report", "")))
+                btns.append(full)
+            col.addWidget(action_row(
+                tr("Full report"), detail=(last.get("report") or "") + (
+                    "  ·  " + tr("readable by root only") if last.get("report") else ""),
+                buttons=tuple(btns)))
+        col.addStretch(1)
+        return page
+
+    def _show_text(self, title: str, text: str, note: str = "") -> None:
+        dlg = OutputDialog(self, title, None, [], text=text, note=note)
+        dlg.setAttribute(Qt.WA_DeleteOnClose)
+        dlg.show()
+
     def _page_maintenance(self) -> QWidget:
         s = self._snap
-        page, col = self._scroll_page()
-        col.addWidget(ui.heading(tr("Maintenance")))
-        col.addWidget(ui.paragraph(tr(
-            "Keep Maze healthy and up to date. Copy a command and run it when ready.")))
-        col.addSpacing(2)
+        page, col = self._page(
+            tr("Maintenance"),
+            tr(
+            "Keep Maze healthy and up to date. Copy a command and run it when ready."))
 
         col.addWidget(section(tr("Updates")))
         d = days_ago(s["last_upgrade"])
         col.addWidget(action_row(
             tr("Last full system update"),
             None if d is None else d < UPDATE_STALE_DAYS, ago_text(s["last_upgrade"]),
-            color=None if d is None or d < UPDATE_STALE_DAYS else WARN_AMBER))
+            color=None if d is None or d < UPDATE_STALE_DAYS else WARN_AMBER, icon="clock"))
         upd = self._updates
         if not shutil.which("checkupdates"):
             col.addWidget(action_row(
@@ -1510,8 +2702,8 @@ class ControlCenter(QWidget):
                 detail = (tr("The check failed — are you online?") if upd == "failed"
                           else tr("Asks the Maze mirrors; nothing else is sent."))
                 col.addWidget(action_row(tr("Check for updates"), detail=detail,
-                                         buttons=(cb,)))
-        col.addWidget(ui.CommandRow("Update the whole system", "sudo pacman -Syu"))
+                                         buttons=(cb,), icon="download-simple"))
+        col.addWidget(command_row("Update the whole system", "sudo pacman -Syu"))
         self._command_row(col, "Update firmware", "fwupdmgr update")
 
         sn = s["snapshots"]
@@ -1523,7 +2715,7 @@ class ControlCenter(QWidget):
                 tr("Automatic snapshots before updates"), active,
                 tr("Active") if active else tr("Not set up"),
                 tr("Last snapshot activity: {when}").format(
-                    when=ago_text(sn["last_activity"]))))
+                    when=ago_text(sn["last_activity"])), icon="clock-counter-clockwise"))
             if sn["configured"]:
                 tk = small_button(tr("Take snapshot now"), "primary")
                 tk.clicked.connect(self._take_snapshot)
@@ -1534,7 +2726,7 @@ class ControlCenter(QWidget):
                 col.addWidget(action_row(
                     tr("Manual snapshot"),
                     detail=tr("Asks for the administrator password."),
-                    buttons=(ls, tk)))
+                    buttons=(ls, tk), icon="camera"))
 
         col.addSpacing(6)
         col.addWidget(section(tr("Scans and cleanup")))
@@ -1557,7 +2749,7 @@ class ControlCenter(QWidget):
             tr("Keeps a tray icon and alerts you when a security service stops, a "
                "service fails or DNS leaks past the VPN.") if tray_ok else
             tr("No system tray is available in this session."),
-            (b1,) if tray_ok else ()))
+            (b1,) if tray_ok else (), icon="bell"))
         auto = bool(self._settings.get("autostart"))
         b2 = small_button(tr("Turn off") if auto else tr("Turn on"),
                           "ghost" if auto else "primary")
@@ -1565,57 +2757,9 @@ class ControlCenter(QWidget):
         if tray_ok:
             col.addWidget(action_row(tr("Start at login"), True if auto else None,
                                      tr("On") if auto else tr("Off"),
-                                     tr("Starts hidden in the tray."), (b2,)))
+                                     tr("Starts hidden in the tray."), (b2,), icon="power"))
         col.addStretch(1)
         return page
-
-    # -- footer ---------------------------------------------------------------
-    def _build_footer(self) -> QHBoxLayout:
-        f = QHBoxLayout()
-        hint = ui.plain_label(tr(
-            "Buttons ask for your password when needed; risky changes are commands "
-            "to copy."))
-        hint.setStyleSheet(f"color: {ui.FAINT}; background: transparent;")
-        hint.setFont(QFont("Sans Serif", 9))
-        # Wraps instead of running under the buttons in longer languages.
-        hint.setWordWrap(True)
-        hint.setMinimumWidth(0)
-        f.addWidget(hint, 1)
-        f.addSpacing(16)
-
-        self._refresh_btn = QPushButton(f"⟳  {tr('Refresh')}")
-        self._refresh_btn.setCursor(Qt.PointingHandCursor)
-        self._refresh_btn.setFixedHeight(42)
-        self._refresh_btn.setStyleSheet(
-            f"""
-            QPushButton {{ color: {ui.TEXT}; background: rgba(255,255,255,0.08);
-                           border: none; border-radius: 12px; padding: 0 22px;
-                           font-size: 12px; }}
-            QPushButton:hover {{ background: rgba(255,255,255,0.16); }}
-            QPushButton:disabled {{ color: {ui.FAINT}; }}
-            """
-        )
-        self._refresh_btn.clicked.connect(self.refresh)
-        if self._collecting:
-            self._refresh_btn.setEnabled(False)
-            self._refresh_btn.setText(f"⟳  {tr('Refreshing…')}")
-
-        close = QPushButton(tr("Close"))
-        close.setCursor(Qt.PointingHandCursor)
-        close.setFixedHeight(42)
-        close.setStyleSheet(
-            f"""
-            QPushButton {{ color: #16181d; background: {ui.ACCENT}; border: none;
-                           border-radius: 12px; padding: 0 26px;
-                           font-size: 12px; font-weight: bold; }}
-            QPushButton:hover {{ background: {ui.ACCENT_HOVER}; }}
-            """
-        )
-        close.clicked.connect(self.close)
-        f.addWidget(self._refresh_btn)
-        f.addSpacing(10)
-        f.addWidget(close)
-        return f
 
     # -- window behaviour -----------------------------------------------------
     def show_centered(self) -> None:
@@ -1624,8 +2768,6 @@ class ControlCenter(QWidget):
         geo.moveCenter(screen.center())
         self.move(geo.topLeft())
         self.show()
-        ui.enable_kde_blur(int(self.winId()), ui.blur_region(
-            self.width(), self.height(), self.devicePixelRatioF()))
 
     def closeEvent(self, event) -> None:  # noqa: N802
         # With background monitoring on, closing hides to the tray.
@@ -1635,16 +2777,32 @@ class ControlCenter(QWidget):
             return
         super().closeEvent(event)
 
-    def mousePressEvent(self, event) -> None:  # noqa: N802
-        if event.button() == Qt.LeftButton and event.position().y() < 60:
-            self._drag_offset = event.globalPosition().toPoint() - self.pos()
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        w, h, g, c = self.width(), self.height(), 5, 12
+        e = Qt.Edge
+        geo = {
+            e.LeftEdge: (0, c, g, h - 2 * c), e.RightEdge: (w - g, c, g, h - 2 * c),
+            e.TopEdge: (c, 0, w - 2 * c, g), e.BottomEdge: (c, h - g, w - 2 * c, g),
+            e.TopEdge | e.LeftEdge: (0, 0, c, c), e.TopEdge | e.RightEdge: (w - c, 0, c, c),
+            e.BottomEdge | e.LeftEdge: (0, h - c, c, c),
+            e.BottomEdge | e.RightEdge: (w - c, h - c, c, c),
+        }
+        for grip in getattr(self, "_grips", []):
+            grip.setGeometry(*geo[grip._edges])
+            grip.raise_()
 
-    def mouseMoveEvent(self, event) -> None:  # noqa: N802
-        if self._drag_offset is not None and event.buttons() & Qt.LeftButton:
-            self.move(event.globalPosition().toPoint() - self._drag_offset)
-
-    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
-        self._drag_offset = None
+    def changeEvent(self, event) -> None:  # noqa: N802
+        super().changeEvent(event)
+        if event.type() == event.Type.WindowStateChange and hasattr(self, "_shell"):
+            maxed = self.isMaximized() or self.isFullScreen()
+            self._shell.radius = 0 if maxed else 12
+            self._shell.update()
+            for grip in getattr(self, "_grips", []):
+                grip.setVisible(not maxed)
+            if getattr(self, "_max_btn", None) is not None:
+                self._max_btn.setToolTip(tr("Restore") if maxed else tr("Maximize"))
+                self._max_btn.update()
 
     def keyPressEvent(self, event) -> None:  # noqa: N802
         if event.key() == Qt.Key_Escape:

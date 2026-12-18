@@ -867,8 +867,29 @@ for u in "${EXP_ENABLED[@]}"; do
         *) warn "${u}: ${st} (expected enabled)" ;;
     esac
 done
+# Hypervisor guest agents: legitimate on a Maze installed INSIDE that
+# hypervisor. On any other machine their ConditionVirtualization= keeps them
+# from ever starting, so an enabled one is clutter (e.g. open-vm-tools pulled in
+# on a VMware *host*), not live-medium residue: WARN with the fix, not FAIL.
+_virt="$(systemd-detect-virt --vm 2>/dev/null || true)"
+guest_agent_hv() {
+    case "$1" in
+        vmtoolsd|vmware-vmblock-fuse) echo vmware ;;
+        vboxservice) echo oracle ;;
+        hv_kvp_daemon|hv_vss_daemon|hv_fcopy_daemon) echo microsoft ;;
+    esac
+}
 for u in "${EXP_DISABLED[@]}"; do
     st="$(systemctl is-enabled "$u" 2>/dev/null || true)"; act="$(systemctl is-active "$u" 2>/dev/null || true)"
+    _hv="$(guest_agent_hv "$u")"
+    if [[ -n "${_hv}" && ( "${st}" == enabled || "${st}" == enabled-runtime ) ]]; then
+        if [[ "${_virt}" == "${_hv}" ]]; then
+            pass "${u}: enabled — this is a ${_hv} guest"
+        else
+            warn "${u}: enabled, but this machine is not a ${_hv} guest (it never starts here; turn it off: sudo systemctl disable ${u})"
+        fi
+        continue
+    fi
     case "${st}" in
         enabled|enabled-runtime) fail "${u}: ENABLED — live-only / must be off on an installed system" ;;
         "") pass "${u}: not present" ;;

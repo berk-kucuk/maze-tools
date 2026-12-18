@@ -190,6 +190,13 @@ def themed_icon(*names: str) -> QIcon:
     """
     _ensure_icon_theme()
     for name in names:
+        if name == "maze-logo":
+            # Not a theme icon: the Maze logo file itself (themes would give a
+            # generic package/archive glyph for any "package" name).
+            ic = logo_icon()
+            if not ic.isNull():
+                return ic
+            continue
         for candidate in (f"{name}-symbolic", name):
             ic = QIcon.fromTheme(candidate)
             if ic is not None and not ic.isNull():
@@ -245,7 +252,9 @@ def icon_pill(names: str | tuple[str, ...], text: str) -> QWidget:
     lab = plain_label(text)
     lab.setStyleSheet(f"color: {DIM}; background: transparent;")
     lab.setFont(QFont("Sans Serif", 9))
-    lay.addWidget(lab)
+    lab.setMinimumWidth(1)  # a long CPU/GPU name must not widen the page
+    lab.setToolTip(text)
+    lay.addWidget(lab, 1)
     return pill
 
 

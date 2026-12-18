@@ -678,8 +678,35 @@ def _iface_has_route(iface: str) -> bool:
                for line in r.stdout.splitlines())
 
 
-def vpn_active() -> tuple[bool, str | None]:
-    """(active?, interface) for a VPN tunnel that is up and routing.
+def _iface_routes_traffic(iface: str) -> bool:
+    """Whether `iface` has a route someone added (default, pushed or static
+    routes), not only the ones the kernel creates for its own address. An
+    installed-but-idle VPN client keeps its tunnel up with an address and
+    nothing else (seen: obscuravpn idle next to an active wg0-mullvad)."""
+    r = _run(["ip", "-o", "route", "show", "table", "all", "dev", iface])
+    if r is None or r.returncode != 0:
+        return True  # cannot tell: do not demote an up tunnel
+    for line in r.stdout.splitlines():
+        line = line.strip()
+        if not line or line.startswith(("local ", "broadcast ", "multicast ", "fe80")):
+            continue
+        if " proto kernel" in f" {line}":
+            continue
+        return True
+    return False
+
+
+def _internet_dev() -> str | None:
+    """The interface traffic to the internet leaves through (IPv4, then v6)."""
+    for probe in ("1.1.1.1", "2606:4700:4700::1111"):
+        dev = _route_dev(probe)
+        if dev:
+            return dev
+    return None
+
+
+def vpn_interfaces() -> list[str]:
+    """Every VPN tunnel that is up and carries at least one route.
 
     A name alone is not enough: a WireGuard interface that was brought down
     still exists, and tap devices belong to VMs, not VPNs. The tunnel must be
@@ -689,7 +716,8 @@ def vpn_active() -> tuple[bool, str | None]:
     try:
         names = sorted(os.listdir("/sys/class/net"))
     except Exception:  # noqa: BLE001
-        return (False, None)
+        return []
+    found: list[str] = []
     for iface in names:
         low = iface.lower()
         if low.startswith(_VPN_NOT):
@@ -706,8 +734,27 @@ def vpn_active() -> tuple[bool, str | None]:
             continue
         if not _iface_has_route(iface):
             continue
-        return (True, iface)
-    return (False, None)
+        found.append(iface)
+    return found
+
+
+def vpn_active() -> tuple[bool, str | None]:
+    """(active?, interface) for the VPN that really carries traffic.
+
+    Several VPN clients can keep a tunnel up at once. The one the internet
+    route goes through wins; else one with routes beyond the kernel's own;
+    else (old behaviour) the first tunnel that is up with any route.
+    """
+    tunnels = vpn_interfaces()
+    if not tunnels:
+        return (False, None)
+    dev = _internet_dev()
+    if dev in tunnels:
+        return (True, dev)
+    for iface in tunnels:
+        if _iface_routes_traffic(iface):
+            return (True, iface)
+    return (True, tunnels[0])
 
 
 def tor_socks_reachable() -> bool:
@@ -769,7 +816,10 @@ def dns_status() -> dict:
     Returns {"servers": [...], "links": {iface: [...]}, "leak": bool | None,
     "leak_via": [iface, ...]}. leak is None when no VPN is up.
     """
-    vpn_on, vpn_if = vpn_active()
+    vpn_on, _vpn_if = vpn_active()
+    # A query sent into any VPN tunnel that is up is not a leak; only the
+    # physical (or other non-VPN) links are.
+    tunnels = set(vpn_interfaces()) if vpn_on else set()
     res: dict = {"servers": [], "links": {}, "leak": None, "leak_via": []}
     stub = False
     try:
@@ -806,7 +856,7 @@ def dns_status() -> dict:
         leak_via: list[str] = []
         for srv, via in used:
             dev = via or _route_dev(srv)
-            if dev and dev != vpn_if and dev != "lo" and dev not in leak_via:
+            if dev and dev not in tunnels and dev != "lo" and dev not in leak_via:
                 leak_via.append(dev)
         res["leak"] = bool(leak_via)
         res["leak_via"] = leak_via
@@ -1325,6 +1375,41 @@ def pending_updates(timeout: float = 90.0) -> tuple[int, list[str]] | None:
         return None
     lines = [ln.strip() for ln in r.stdout.splitlines() if ln.strip()]
     return (len(lines), lines)
+
+
+def _dm_crypt(name: str, depth: int = 0) -> bool:
+    """Whether block device `name` (dm-0, nvme0n1p2…) is, or sits on, dm-crypt."""
+    base = Path("/sys/class/block", name)
+    try:
+        if (base / "dm" / "uuid").read_text().startswith("CRYPT-"):
+            return True
+    except OSError:
+        pass
+    if depth > 4:
+        return False
+    try:
+        slaves = os.listdir(base / "slaves")
+    except OSError:
+        return False
+    return any(_dm_crypt(s, depth + 1) for s in slaves)
+
+
+def root_encrypted() -> bool | None:
+    """Whether / lives on an encrypted device (LUKS, also under LVM)."""
+    r = _run(["findmnt", "-n", "-o", "SOURCE", "/"])
+    if r is None or r.returncode != 0 or not r.stdout.strip():
+        return None
+    src = r.stdout.strip().split("[", 1)[0]
+    if not src.startswith("/dev/"):
+        return None
+    return _dm_crypt(os.path.basename(os.path.realpath(src)))
+
+
+def uptime_seconds() -> float | None:
+    try:
+        return float(Path("/proc/uptime").read_text().split()[0])
+    except (OSError, ValueError, IndexError):
+        return None
 
 
 def snapshot_info() -> dict:
