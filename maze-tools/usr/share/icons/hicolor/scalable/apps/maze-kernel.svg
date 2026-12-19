@@ -1,0 +1,64 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <title>Maze Kernel</title>
+  <!-- Maze Kernel: a processor package — pins, a lit bevel, traces running to the die — with the Maze star at its core: the kernel the machine boots. Black and white, lit from the centre like the other Maze apps. -->
+  <defs>
+    <radialGradient id="lift" cx="512" cy="600" r="560" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.075"/>
+      <stop offset="1" stop-color="#ffffff" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="sheen" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.10"/>
+      <stop offset="0.35" stop-color="#ffffff" stop-opacity="0.02"/>
+      <stop offset="1" stop-color="#ffffff" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.30"/>
+      <stop offset="0.5" stop-color="#ffffff" stop-opacity="0.04"/>
+      <stop offset="1" stop-color="#ffffff" stop-opacity="0.16"/>
+    </linearGradient>
+    <linearGradient id="lit" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="1" stop-color="#c9c9d2"/>
+    </linearGradient>
+    <linearGradient id="frame" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="1" stop-color="#b4b4be"/>
+    </linearGradient>
+    <linearGradient id="pin" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="1" stop-color="#9c9ca6"/>
+    </linearGradient>
+    <linearGradient id="body" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#2e2e35"/>
+      <stop offset="0.6" stop-color="#121216"/>
+      <stop offset="1" stop-color="#08080a"/>
+    </linearGradient>
+    <linearGradient id="bodyrim" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="0.55" stop-color="#d6d6de"/>
+      <stop offset="1" stop-color="#8e8e98"/>
+    </linearGradient>
+    <radialGradient id="core" cx="512" cy="512" r="190" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.55"/>
+      <stop offset="0.4" stop-color="#ffffff" stop-opacity="0.12"/>
+      <stop offset="1" stop-color="#ffffff" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect width="1024" height="1024" rx="228" fill="#000"/>
+  <rect width="1024" height="1024" rx="228" fill="url(#lift)"/>
+  <rect width="1024" height="1024" rx="228" fill="url(#sheen)"/>
+  <rect x="3" y="3" width="1018" height="1018" rx="225" fill="none" stroke="url(#rim)" stroke-width="6"/>
+  <!-- pins -->
+  <rect x="387" y="190" width="34" height="80" fill="url(#pin)"/><rect x="387" y="754" width="34" height="80" fill="url(#pin)"/><rect x="190" y="387" width="80" height="34" fill="url(#pin)"/><rect x="754" y="387" width="80" height="34" fill="url(#pin)"/><rect x="495" y="190" width="34" height="80" fill="url(#pin)"/><rect x="495" y="754" width="34" height="80" fill="url(#pin)"/><rect x="190" y="495" width="80" height="34" fill="url(#pin)"/><rect x="754" y="495" width="80" height="34" fill="url(#pin)"/><rect x="603" y="190" width="34" height="80" fill="url(#pin)"/><rect x="603" y="754" width="34" height="80" fill="url(#pin)"/><rect x="190" y="603" width="80" height="34" fill="url(#pin)"/><rect x="754" y="603" width="80" height="34" fill="url(#pin)"/>
+  <!-- package: lit bevel around a dark body -->
+  <rect x="290" y="290" width="444" height="444" fill="url(#body)" stroke="url(#bodyrim)" stroke-width="40" stroke-linejoin="miter"/>
+  <circle cx="346" cy="346" r="12" fill="#ffffff" fill-opacity="0.55"/>
+  <!-- traces from the pins to the die -->
+  <path d="M404 312 V376 M404 712 V648 M312 404 H376 M712 404 H648 M512 312 V376 M512 712 V648 M312 512 H376 M712 512 H648 M620 312 V376 M620 712 V648 M312 620 H376 M712 620 H648" stroke="#ffffff" stroke-opacity="0.20" stroke-width="7" stroke-linecap="round"/>
+  <circle cx="404" cy="376" r="9" fill="#ffffff" fill-opacity="0.38"/><circle cx="404" cy="648" r="9" fill="#ffffff" fill-opacity="0.38"/><circle cx="376" cy="404" r="9" fill="#ffffff" fill-opacity="0.38"/><circle cx="648" cy="404" r="9" fill="#ffffff" fill-opacity="0.38"/><circle cx="512" cy="376" r="9" fill="#ffffff" fill-opacity="0.38"/><circle cx="512" cy="648" r="9" fill="#ffffff" fill-opacity="0.38"/><circle cx="376" cy="512" r="9" fill="#ffffff" fill-opacity="0.38"/><circle cx="648" cy="512" r="9" fill="#ffffff" fill-opacity="0.38"/><circle cx="620" cy="376" r="9" fill="#ffffff" fill-opacity="0.38"/><circle cx="620" cy="648" r="9" fill="#ffffff" fill-opacity="0.38"/><circle cx="376" cy="620" r="9" fill="#ffffff" fill-opacity="0.38"/><circle cx="648" cy="620" r="9" fill="#ffffff" fill-opacity="0.38"/>
+  <!-- die -->
+  <rect x="392" y="392" width="240" height="240" fill="#000" stroke="#ffffff" stroke-opacity="0.22" stroke-width="6"/>
+  <circle cx="512" cy="512" r="190" fill="url(#core)"/>
+  <!-- the Maze star: the kernel at the heart of the chip -->
+  <path fill="url(#lit)" d="M512 410 C524.2 499.8 524.2 499.8 614 512 C524.2 524.2 524.2 524.2 512 614 C499.8 524.2 499.8 524.2 410 512 C499.8 499.8 499.8 499.8 512 410Z"/>
+</svg>

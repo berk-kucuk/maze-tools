@@ -37,9 +37,11 @@ from PySide6.QtGui import (  # noqa: E402
 )
 from PySide6.QtWidgets import (  # noqa: E402
     QApplication,
+    QDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
+    QPushButton,
     QScrollArea,
     QTextEdit,
     QVBoxLayout,
@@ -47,14 +49,18 @@ from PySide6.QtWidgets import (  # noqa: E402
 )
 
 WIN_W, WIN_H = 900, 856
+WARN_AMBER = "#e0a458"  # same amber as the Control Center
 HELPER = "/usr/local/bin/maze-kernel-helper"
 # The app/window icon: a white chip with a swap arrow, in the same house style
 # as maze-hardware/maze-panic (see usr/share/pixmaps/maze-kernel.svg).
 APP_ICON = "/usr/share/pixmaps/maze-kernel.svg"
-# One white line-art icon per kernel (Tux, hourglass, ensō + bolt, shield) on
-# the same 24px grid as maze-hardware's; generic.svg covers any kernel outside
-# the catalog.
-KERNEL_ICON_DIR = "/usr/share/pixmaps/maze-kernel"
+# The full-colour app logo (menu, taskbar, window): same family tile as the
+# other Maze apps, in the window, the taskbar and the app's own header.
+# APP_ICON above is the old line glyph, kept only as the pixmaps fallback.
+APP_LOGO = "/usr/share/icons/hicolor/scalable/apps/maze-kernel.svg"
+# Bundled Phosphor line icons (MIT, shared with the Control Center): one per
+# kernel, plus the action icons. cpu.svg covers any kernel outside the catalog.
+PHOSPHOR_DIR = "/usr/local/lib/maze/icons/phosphor"
 
 # The kernels Maze offers. Kept in lockstep with maze-kernel-helper's CATALOG.
 KERNELS = (
@@ -62,7 +68,7 @@ KERNELS = (
         "pkg": "linux",
         "name": "Linux",
         "tag": "Vanilla · Stable",
-        "icon": "linux.svg",
+        "icon": "linux-logo",
         "desc": "The default Arch kernel. Newest features and the widest "
                 "hardware support. Kept as the safe fallback.",
     },
@@ -70,7 +76,7 @@ KERNELS = (
         "pkg": "linux-lts",
         "name": "Linux LTS",
         "tag": "Long-Term Support",
-        "icon": "linux-lts.svg",
+        "icon": "anchor-simple",
         "desc": "An older, extra-stable kernel with long-term support. The "
                 "reliable choice for servers and troubleshooting.",
     },
@@ -78,7 +84,7 @@ KERNELS = (
         "pkg": "linux-zen",
         "name": "Linux Zen",
         "tag": "Performance · Desktop",
-        "icon": "linux-zen.svg",
+        "icon": "gauge",
         "desc": "Tuned by the Zen project for a snappier, lower-latency "
                 "desktop. Great for daily driving and gaming.",
     },
@@ -86,7 +92,7 @@ KERNELS = (
         "pkg": "linux-hardened",
         "name": "Linux Hardened",
         "tag": "Security · Mitigations",
-        "icon": "linux-hardened.svg",
+        "icon": "shield-check",
         "desc": "A security-focused kernel with extra exploit mitigations and "
                 "a hardened configuration. Fits Maze's threat model.",
     },
@@ -105,12 +111,27 @@ def _run(cmd: list[str]) -> str:
         return ""
 
 
+def pkgbase_from_release(release: str) -> str:
+    """Guess the pkgbase from a uname release by its Arch suffix.
+
+    Used when /usr/lib/modules/<release> is gone: after a kernel update and
+    before the reboot, the running kernel's directory has already been
+    replaced by the new version, so the running kernel read as "unknown" and
+    lost its Running mark and its protection against removal."""
+    for suffix, pkg in (("-lts", "linux-lts"), ("-zen", "linux-zen"),
+                        ("-hardened", "linux-hardened")):
+        if suffix in release:
+            return pkg
+    return "linux" if re.search(r"-arch\d+-\d+$", release) else ""
+
+
 def running_pkgbase() -> str:
+    release = os.uname().release
     try:
-        with open(f"/usr/lib/modules/{os.uname().release}/pkgbase") as fh:
+        with open(f"/usr/lib/modules/{release}/pkgbase") as fh:
             return fh.read().strip()
     except OSError:
-        return ""
+        return pkgbase_from_release(release)
 
 
 def installed_versions() -> dict[str, str]:
@@ -153,6 +174,44 @@ def installed_kvers() -> dict[str, str]:
     return out
 
 
+NVIDIA_BLACKLIST = "/usr/lib/modprobe.d/nvidia-utils.conf"
+
+
+def nvidia_module_ok(kver: str) -> bool:
+    """False only when nouveau is blacklisted and no nvidia module exists for
+    `kver` — maze-sb-sign then refuses to boot that kernel by default."""
+    if not os.path.exists(NVIDIA_BLACKLIST):
+        return True
+    try:
+        r = subprocess.run(["modinfo", "-k", kver, "-n", "nvidia"],
+                           capture_output=True, timeout=8)
+    except Exception:  # noqa: BLE001
+        return True   # cannot tell: do not second-guess the signer
+    return r.returncode == 0
+
+
+def boot_target() -> tuple[str | None, bool, str | None]:
+    """(pkgbase that really boots next, pinned?, pkgbase that was wanted but
+    is skipped because its NVIDIA module is missing — else None).
+
+    Mirrors maze-sb-sign's transient NVIDIA fallback: the wanted kernel (the
+    pin, else the newest) is passed over for the newest kernel that has the
+    driver built. Without this the switcher kept showing the pinned kernel as
+    "Boots next" while the machine booted another one.
+    """
+    want, pinned = default_pkgbase()
+    if want is None:
+        return None, pinned, None
+    kvers = installed_kvers()
+    if nvidia_module_ok(kvers[want]):
+        return want, pinned, None
+    for pkg, kver in sorted(kvers.items(), key=lambda kv: _natural_key(kv[1]),
+                            reverse=True):
+        if pkg != want and nvidia_module_ok(kver):
+            return pkg, pinned, want
+    return want, pinned, None
+
+
 def default_pkgbase() -> tuple[str | None, bool]:
     """(pkgbase of the default boot kernel, True if pinned by the user).
 
@@ -185,9 +244,49 @@ def kernel_meta(pkg: str) -> dict | None:
 
 
 def kernel_icon(meta: dict | None) -> str:
-    path = os.path.join(KERNEL_ICON_DIR, meta["icon"]) if meta else ""
-    return path if path and os.path.isfile(path) else os.path.join(
-        KERNEL_ICON_DIR, "generic.svg")
+    """A Phosphor line icon that says what the kernel is for (Tux, an anchor
+    for long-term support, a gauge for speed, a shield for hardening)."""
+    name = meta["icon"] if meta else "cpu"
+    path = os.path.join(PHOSPHOR_DIR, f"{name}.svg")
+    return path if os.path.isfile(path) else os.path.join(PHOSPHOR_DIR, "cpu.svg")
+
+
+def phosphor(name: str, px: int, color: str, dpr: float):
+    return ui.svg_pixmap(os.path.join(PHOSPHOR_DIR, f"{name}.svg"), px, dpr,
+                         QColor(color))
+
+
+def nvidia_needed() -> bool:
+    """nvidia-utils blacklists nouveau: a kernel without an nvidia module
+    then starts with no display driver."""
+    return os.path.exists(NVIDIA_BLACKLIST)
+
+
+def has_nvidia_dkms() -> bool:
+    """A DKMS build of the NVIDIA driver (built for every installed kernel)."""
+    return any(re.match(r"^nvidia.*-dkms$", n) for n in _run(["pacman", "-Qq"]).split())
+
+
+def driver_after_install(pkg: str, dkms: bool) -> bool:
+    """Will <pkg> have an NVIDIA module once installed? Arch prebuilds the
+    driver only for linux and linux-lts (the helper adds nvidia-open-lts)."""
+    return pkg in ("linux", "linux-lts") or dkms
+
+
+def remove_block(pkg: str, running: str, kvers: dict[str, str]) -> tuple[str, str]:
+    """(short label, full reason) for why <pkg> cannot be removed here, or
+    ('', '') when it can. Same rules as the helper, so the two never disagree."""
+    if pkg == running:
+        return tr("In use"), tr("This is the kernel you are running. Restart into "
+                                "another kernel to remove it.")
+    if pkg == "linux":
+        return tr("Base kernel"), tr("The base Linux kernel always stays as a safe "
+                                     "fallback.")
+    if len([k for k in kvers if k != pkg]) < 2:
+        return tr("Kept for recovery"), tr("Keep at least two kernels: the recovery "
+                                           "entry starts the second one if an update "
+                                           "breaks the main kernel.")
+    return "", ""
 
 
 class Spinner(QWidget):
@@ -245,71 +344,58 @@ class Spinner(QWidget):
         p.end()
 
 
-class FlowArrow(QWidget):
-    """The faint → between 'running now' and 'boots next' in the summary."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.setFixedSize(44, 32)
-
-    def paintEvent(self, _event) -> None:  # noqa: N802
-        p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing)
-        y = self.height() / 2
-        p.setPen(QPen(QColor(255, 255, 255, 70), 1.6, Qt.SolidLine, Qt.RoundCap,
-                      Qt.RoundJoin))
-        p.drawLine(QPointF(6, y), QPointF(self.width() - 7, y))
-        p.drawPolyline([QPointF(self.width() - 12, y - 5),
-                        QPointF(self.width() - 7, y),
-                        QPointF(self.width() - 12, y + 5)])
-        p.end()
-
-
 class KernelCard(ui.GlassCard):
-    """One kernel: icon, name, live chips, tagline, description and actions."""
+    """One kernel: icon, name, what it is doing now, and one clear action.
 
-    def __init__(self, meta: dict, running: str,
-                 installed: dict[str, str], default: str | None,
-                 pinned: bool, on_action) -> None:
+    Which kernel starts is decided in the Startup card above; a card only
+    offers "Start by default" for a kernel that does not already start."""
+
+    def __init__(self, meta: dict, running: str, installed: dict[str, str],
+                 kvers: dict[str, str], target: str | None, dkms: bool,
+                 on_action) -> None:
         super().__init__(radius=14)
-        pkg = meta["pkg"]
+        pkg, name = meta["pkg"], meta["name"]
         is_installed = pkg in installed
         is_running = pkg == running
-        is_default = default is not None and pkg == default
-        # The kernel that boots next gets a brighter rim so it stands
-        # out in the list at a glance.
-        self.set_emphasis(is_default)
+        starts = target is not None and pkg == target
+        nv = nvidia_needed()
+        if is_installed:
+            driver_ok = not nv or pkg not in kvers or nvidia_module_ok(kvers[pkg])
+        else:
+            driver_ok = not nv or driver_after_install(pkg, dkms)
+        self.set_emphasis(starts)
 
         row = QHBoxLayout(self)
-        row.setContentsMargins(18, 14, 20, 14)
+        row.setContentsMargins(18, 16, 20, 16)
         row.setSpacing(18)
 
-        tile = ui.IconTile(kernel_icon(meta), 60)
+        tile = ui.IconTile(kernel_icon(meta), 56)
         tile.set_state(dim=not is_installed,
                        dot=QColor(ui.OK_GREEN) if is_running else None)
-        row.addWidget(tile, 0, Qt.AlignVCenter)
+        row.addWidget(tile, 0, Qt.AlignTop)
 
-        # -- text column -----------------------------------------------------
         col = QVBoxLayout()
-        col.setSpacing(3)
+        col.setSpacing(4)
         title = QHBoxLayout()
         title.setSpacing(8)
-        title.addWidget(ui.label(meta["name"], 13.5,
-                                 ui.TEXT if is_installed else ui.DIM, QFont.DemiBold))
-        title.addSpacing(2)
+        title.addWidget(ui.label(name, 14, ui.TEXT if is_installed else ui.DIM,
+                                 QFont.DemiBold))
+        title.addSpacing(4)
         if is_running:
             title.addWidget(ui.chip(tr("Running"), ui.OK_GREEN), 0, Qt.AlignVCenter)
-        if is_default:
-            title.addWidget(ui.chip(tr("Default") if pinned else tr("Default · auto"),
-                                    "#ffffff"), 0, Qt.AlignVCenter)
-        if is_installed and not is_running and not is_default:
+        if starts:
+            title.addWidget(ui.chip(tr("Starts next"), "#ffffff"), 0, Qt.AlignVCenter)
+        if is_installed and not is_running and not starts:
             title.addWidget(ui.chip(tr("Installed"), ui.DIM, dot=False), 0, Qt.AlignVCenter)
         if not is_installed:
-            title.addWidget(ui.chip(tr("Available"), ui.FAINT, dot=False), 0, Qt.AlignVCenter)
+            title.addWidget(ui.chip(tr("Not installed"), ui.FAINT, dot=False), 0,
+                            Qt.AlignVCenter)
+        if not driver_ok:
+            title.addWidget(ui.chip(tr("No NVIDIA driver"), WARN_AMBER), 0, Qt.AlignVCenter)
         title.addStretch(1)
         col.addLayout(title)
         col.addWidget(ui.label(ui.caps(tr(meta["tag"])), 7.5, ui.FAINT, QFont.Bold, 1.1))
-        col.addSpacing(3)
+        col.addSpacing(2)
         desc = ui.label(tr(meta["desc"]), 9.5, ui.DIM)
         desc.setWordWrap(True)
         col.addWidget(desc)
@@ -321,30 +407,151 @@ class KernelCard(ui.GlassCard):
         col.addWidget(pkgline)
         row.addLayout(col, 1)
 
-        # -- action column ---------------------------------------------------
         acts = QVBoxLayout()
         acts.setSpacing(8)
         acts.addStretch(1)
+        dpr = self.devicePixelRatioF()
         if not is_installed:
-            b = ui.pill_button(tr("Install"), "primary")
+            b = ui.pill_button(tr("Install"), "primary",
+                               phosphor("download-simple", 16, "#0a0a0c", dpr))
+            b.setMinimumWidth(170)
             b.clicked.connect(lambda: on_action("install", pkg))
             acts.addWidget(b)
         else:
-            # The running kernel is not necessarily the boot default (it may
-            # have been picked from the firmware's recovery entry), so it can
-            # be made the default like any other.
-            if not is_default or not pinned:
-                b = ui.pill_button(tr("Set as default"), "primary")
-                b.clicked.connect(lambda: on_action("set-default", pkg))
+            if not starts:
+                b = ui.pill_button(tr("Start by default"), "primary",
+                                   phosphor("power", 16, "#0a0a0c", dpr))
+                b.setMinimumWidth(170)
+                if driver_ok:
+                    b.clicked.connect(lambda: on_action("set-default", pkg))
+                else:
+                    b.setEnabled(False)
+                    b.setToolTip(tr("{name} has no NVIDIA driver, so it would start "
+                                    "with a black screen. Install nvidia-open-dkms "
+                                    "first.").format(name=name))
                 acts.addWidget(b)
-            rm = ui.pill_button(tr("Remove"), "danger")
-            can_remove = not is_running and pkg != "linux"
-            rm.setEnabled(can_remove)
-            if can_remove:
+            short, why = remove_block(pkg, running, kvers)
+            if why:
+                # Not a dead button: say why it stays, with the full reason on hover.
+                keep = QHBoxLayout()
+                keep.setSpacing(6)
+                keep.addStretch(1)
+                ic = QLabel()
+                ic.setStyleSheet("background: transparent;")
+                ic.setPixmap(phosphor("lock-simple", 14, ui.FAINT, dpr))
+                keep.addWidget(ic, 0, Qt.AlignVCenter)
+                lab = ui.label(short, 9, ui.FAINT, QFont.Medium)
+                keep.addWidget(lab, 0, Qt.AlignVCenter)
+                keep.addStretch(1)
+                holder = QWidget()
+                holder.setStyleSheet("background: transparent;")
+                holder.setLayout(keep)
+                holder.setMinimumWidth(170)
+                holder.setFixedHeight(36)
+                holder.setToolTip(why)
+                acts.addWidget(holder)
+            else:
+                rm = ui.pill_button(tr("Remove"), "danger",
+                                    phosphor("trash", 15, ui.BAD_RED, dpr))
+                rm.setMinimumWidth(170)
                 rm.clicked.connect(lambda: on_action("remove", pkg))
-            acts.addWidget(rm)
+                acts.addWidget(rm)
         acts.addStretch(1)
         row.addLayout(acts, 0)
+
+
+class ModeSwitch(QFrame):
+    """Automatic | Always <kernel>: the one place that decides what starts."""
+
+    def __init__(self, pinned: bool, target_name: str, on_auto, on_fixed) -> None:
+        super().__init__()
+        self.setObjectName("modeswitch")
+        self.setStyleSheet(
+            "QFrame#modeswitch { background: rgba(255,255,255,0.05);"
+            " border: 1px solid rgba(255,255,255,0.10); border-radius: 13px; }")
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(4, 4, 4, 4)
+        lay.setSpacing(4)
+        for text, active, cb in ((tr("Automatic"), not pinned, on_auto),
+                                 (tr("Always {name}").format(name=target_name), pinned,
+                                  on_fixed)):
+            b = QPushButton(text)
+            b.setCursor(Qt.ArrowCursor if active else Qt.PointingHandCursor)
+            b.setFixedHeight(32)
+            b.setFont(ui.font(9.5, QFont.Bold if active else QFont.Medium))
+            if active:
+                b.setStyleSheet("QPushButton { color: #0a0a0c; background: #f2f3f5;"
+                                " border: none; border-radius: 10px; padding: 0 16px; }")
+            else:
+                b.setStyleSheet(f"QPushButton {{ color: {ui.DIM}; background: transparent;"
+                                " border: none; border-radius: 10px; padding: 0 16px; }"
+                                "QPushButton:hover { color: #ffffff;"
+                                " background: rgba(255,255,255,0.08); }")
+                b.clicked.connect(cb)
+            lay.addWidget(b)
+
+
+class ConfirmDialog(QDialog):
+    """A Maze-styled yes/no question with an optional amber warning."""
+
+    def __init__(self, parent: QWidget, icon: str, title: str, body: str,
+                 warning: str, ok_text: str, kind: str) -> None:
+        super().__init__(parent)
+        self.setWindowFlags(Qt.Dialog | Qt.FramelessWindowHint)
+        self.setAttribute(Qt.WA_TranslucentBackground)
+        self.setModal(True)
+        self.setFixedWidth(520)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        panel = QFrame()
+        panel.setObjectName("confirm")
+        panel.setStyleSheet(
+            f"QFrame#confirm {{ background: {ui.PANEL_BLACK}; border-radius: 18px;"
+            " border: 1px solid rgba(255,255,255,0.16); }")
+        outer.addWidget(panel)
+        lay = QVBoxLayout(panel)
+        lay.setContentsMargins(26, 24, 26, 22)
+        lay.setSpacing(14)
+        top = QHBoxLayout()
+        top.setSpacing(14)
+        tile = ui.IconTile(icon, 44)
+        top.addWidget(tile, 0, Qt.AlignTop)
+        t = ui.label(title, 15, ui.TEXT, QFont.Bold)
+        t.setWordWrap(True)
+        top.addWidget(t, 1, Qt.AlignVCenter)
+        lay.addLayout(top)
+        b = ui.label(body, 10, ui.DIM)
+        b.setWordWrap(True)
+        lay.addWidget(b)
+        if warning:
+            box = QFrame()
+            box.setObjectName("warnbox")
+            box.setStyleSheet(
+                "QFrame#warnbox { background: rgba(224,164,88,0.10);"
+                " border: 1px solid rgba(224,164,88,0.35); border-radius: 12px; }")
+            bl = QHBoxLayout(box)
+            bl.setContentsMargins(14, 12, 14, 12)
+            bl.setSpacing(12)
+            ic = QLabel()
+            ic.setStyleSheet("background: transparent; border: none;")
+            ic.setPixmap(phosphor("warning", 20, WARN_AMBER, self.devicePixelRatioF()))
+            bl.addWidget(ic, 0, Qt.AlignTop)
+            w = ui.label(warning, 9.5, "#f0d2a8")
+            w.setWordWrap(True)
+            w.setStyleSheet("color: #f0d2a8; background: transparent; border: none;")
+            bl.addWidget(w, 1)
+            lay.addWidget(box)
+        lay.addSpacing(4)
+        bar = QHBoxLayout()
+        bar.addStretch(1)
+        cancel = ui.pill_button(tr("Cancel"), "ghost")
+        cancel.clicked.connect(self.reject)
+        bar.addWidget(cancel)
+        ok = ui.pill_button(ok_text, kind)
+        ok.clicked.connect(self.accept)
+        bar.addWidget(ok)
+        lay.addLayout(bar)
+        cancel.setFocus()
 
 
 class RunPanel(QWidget):
@@ -436,6 +643,7 @@ class RunPanel(QWidget):
         self._set_status(tr("Authorising…"), ui.DIM)
         self._spinner.start()
         self._log.clear()
+        self._got_output = False
         self._close.setEnabled(False)
         self.resize(self.parent().size())
         self.show()
@@ -458,6 +666,7 @@ class RunPanel(QWidget):
         data = bytes(self._proc.readAll()).decode("utf-8", "replace")
         if not data:
             return
+        self._got_output = True
         self._set_status(tr("Running…"), ui.DIM)
         self._log.moveCursor(QTextCursor.End)
         self._log.insertPlainText(data)
@@ -473,8 +682,10 @@ class RunPanel(QWidget):
             self._done(-1, None)
 
     def _done(self, code: int, _status) -> None:
-        if code in (126, 127):
+        if code in (126, 127) and not getattr(self, "_got_output", False):
             # pkexec: 126 = dialog dismissed, 127 = not authorised. Nothing ran.
+            # (The helper prints before it does anything, so output means it
+            # did run and the 126/127 is its own — a failed command.)
             self._log.append("\n" + tr("Authorisation was cancelled or denied — "
                                        "nothing was changed."))
             self._set_status(tr("Cancelled."), ui.DIM)
@@ -482,6 +693,11 @@ class RunPanel(QWidget):
         elif code == 0:
             self._set_status(tr("Completed successfully."), ui.OK_GREEN)
             self._spinner.stop("ok")
+        elif code == 3:
+            # Installed, but no NVIDIA module for it (see the helper's warning).
+            self._set_status(tr("Installed — but not bootable with the NVIDIA driver yet."),
+                             WARN_AMBER)
+            self._spinner.stop("idle")
         else:
             self._set_status(tr("Finished with errors."), ui.BAD_RED)
             self._spinner.stop("fail")
@@ -494,7 +710,7 @@ class KernelSwitcher(QWidget):
         super().__init__()
         self._drag_offset: QPoint | None = None
         self.setWindowTitle("Maze Kernel Switcher")
-        self.setWindowIcon(QIcon(APP_ICON))
+        self.setWindowIcon(QIcon(APP_LOGO))
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowSystemMenuHint)
         self.setAttribute(Qt.WA_TranslucentBackground)
         # The kernel list scrolls, so on a short screen (1366x768) the window
@@ -515,18 +731,23 @@ class KernelSwitcher(QWidget):
         self._clear_layout(self._outer)
         running = running_pkgbase()
         installed = installed_versions()
-        default, pinned = default_pkgbase()
+        kvers = installed_kvers()
+        target, pinned, skipped = boot_target()
+        self._state = {"running": running, "kvers": kvers, "target": target,
+                       "pinned": pinned, "dkms": has_nvidia_dkms()}
         self._outer.addLayout(ui.app_header(
-            APP_ICON, "MAZE KERNEL", tr("Kernel Switcher"),
-            self._set_language, self.close, self.devicePixelRatioF()))
+            APP_LOGO, "MAZE KERNEL", tr("Kernel Switcher"),
+            self._set_language, self.close, self.devicePixelRatioF(), logo=True))
         self._outer.addSpacing(20)
-        self._outer.addWidget(self._summary(running, default, pinned))
+        self._outer.addLayout(ui.section_label(tr("Startup")))
+        self._outer.addSpacing(10)
+        self._outer.addWidget(self._startup(running, kvers, target, pinned, skipped))
         self._outer.addSpacing(22)
         count = ui.label(tr("{n} installed").format(n=len(installed)), 8, ui.FAINT,
                          QFont.DemiBold, 0.6)
         self._outer.addLayout(ui.section_label(tr("Kernels"), count))
         self._outer.addSpacing(10)
-        self._outer.addWidget(self._list(running, installed, default, pinned), 1)
+        self._outer.addWidget(self._list(running, installed, kvers, target), 1)
         self._outer.addSpacing(14)
         self._outer.addLayout(self._footer())
 
@@ -545,57 +766,96 @@ class KernelSwitcher(QWidget):
                 cls._clear_layout(it.layout())
                 it.layout().deleteLater()
 
-    @staticmethod
-    def _summary_half(caption: str, color: str, pkg: str | None, detail: str,
-                      running: bool) -> QHBoxLayout:
+    def _fact(self, icon: str, caption: str, pkg: str | None, detail: str,
+              dot: bool) -> QHBoxLayout:
+        """One line of the Startup card: icon tile, caption, kernel, version."""
         meta = kernel_meta(pkg or "")
         lay = QHBoxLayout()
-        lay.setSpacing(16)
-        tile = ui.IconTile(kernel_icon(meta), 60)
-        tile.set_state(dot=QColor(ui.OK_GREEN) if running else None)
+        lay.setSpacing(14)
+        tile = ui.IconTile(os.path.join(PHOSPHOR_DIR, f"{icon}.svg"), 44)
+        tile.set_state(dot=QColor(ui.OK_GREEN) if dot else None)
         lay.addWidget(tile, 0, Qt.AlignVCenter)
         col = QVBoxLayout()
-        col.setSpacing(4)
-        col.addStretch(1)
-        chip_row = QHBoxLayout()
-        chip_row.addWidget(ui.chip(ui.caps(caption), color))
-        chip_row.addStretch(1)
-        col.addLayout(chip_row)
-        col.addWidget(ui.label(meta["name"] if meta else (pkg or tr("unknown")),
-                               15, ui.TEXT, QFont.Bold))
+        col.setSpacing(1)
+        col.addWidget(ui.label(ui.caps(caption), 7.5, ui.FAINT, QFont.Bold, 1.1))
+        line = QHBoxLayout()
+        line.setSpacing(10)
+        line.addWidget(ui.label(meta["name"] if meta else (pkg or tr("unknown")),
+                                13.5, ui.TEXT, QFont.Bold))
         det = QLabel(detail)
         det.setStyleSheet(f"color: {ui.FAINT}; background: transparent;")
-        det.setFont(QFont(ui.MONO, 8))
-        col.addWidget(det)
-        col.addStretch(1)
+        det.setFont(QFont(ui.MONO, 8.5))
+        line.addWidget(det, 0, Qt.AlignVCenter)
+        line.addStretch(1)
+        col.addLayout(line)
         lay.addLayout(col, 1)
         return lay
 
-    def _summary(self, running: str, default: str | None, pinned: bool) -> QWidget:
-        """Two halves: what runs now, and what the next boot will run."""
+    def _startup(self, running: str, kvers: dict[str, str], target: str | None,
+                 pinned: bool, skipped: str | None) -> QWidget:
+        """What runs now, what starts next, and the one switch that decides it."""
         card = ui.GlassCard(radius=14)
-        lay = QHBoxLayout(card)
-        lay.setContentsMargins(20, 18, 22, 18)
-        lay.setSpacing(12)
-        lay.addLayout(self._summary_half(
-            tr("Currently running"), ui.OK_GREEN, running, os.uname().release,
-            True), 1)
-        lay.addWidget(FlowArrow(), 0, Qt.AlignVCenter)
-        lay.addSpacing(6)
-        mode = tr("pinned by you") if pinned else tr("automatic: newest installed")
-        lay.addLayout(self._summary_half(
-            tr("Boots next"), "#ffffff", default, mode, default == running), 1)
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(20, 18, 20, 18)
+        lay.setSpacing(14)
+        facts = QHBoxLayout()
+        facts.setSpacing(24)
+        release = os.uname().release
+        facts.addLayout(self._fact(kernel_meta(running)["icon"] if kernel_meta(running)
+                                   else "cpu", tr("Running now"), running, release,
+                                   True), 1)
+        facts.addLayout(self._fact("power", tr("Starts next"), target,
+                                   kvers.get(target or "", ""), False), 1)
+        lay.addLayout(facts)
+
+        notes: list[str] = []
+        if running in kvers and kvers[running] != release:
+            notes.append(tr("Restart to finish the update to {kver}.").format(
+                kver=kvers[running]))
+        if skipped:
+            sm, tm = kernel_meta(skipped), kernel_meta(target or "")
+            notes.append(tr("{name} has no NVIDIA driver yet, so {other} starts "
+                            "instead.").format(name=sm["name"] if sm else skipped,
+                                               other=tm["name"] if tm else target))
+        for n in notes:
+            row = QHBoxLayout()
+            row.setSpacing(8)
+            ic = QLabel()
+            ic.setStyleSheet("background: transparent;")
+            ic.setPixmap(phosphor("info", 16, WARN_AMBER, self.devicePixelRatioF()))
+            row.addWidget(ic, 0, Qt.AlignTop)
+            lab = ui.label(n, 9.5, WARN_AMBER)
+            lab.setWordWrap(True)
+            row.addWidget(lab, 1)
+            lay.addLayout(row)
+
+        sep = QFrame()
+        sep.setFixedHeight(1)
+        sep.setStyleSheet("background: rgba(255,255,255,0.08); border: none;")
+        lay.addWidget(sep)
+
+        mode = QHBoxLayout()
+        mode.setSpacing(18)
+        tm = kernel_meta(target or "")
+        tname = tm["name"] if tm else (target or "")
+        mode.addWidget(ModeSwitch(
+            pinned, tname,
+            on_auto=lambda: self._action("clear-default", ""),
+            on_fixed=lambda: self._action("set-default", target or "")), 0, Qt.AlignVCenter)
         if pinned:
-            auto = ui.pill_button(tr("Use newest"), "ghost")
-            auto.setToolTip(tr("Clear the pinned default ({pkg}); the newest "
-                               "installed kernel will boot from now on."
-                               ).format(pkg=default))
-            auto.clicked.connect(lambda: self._action("clear-default", ""))
-            lay.addWidget(auto, 0, Qt.AlignVCenter)
+            text = tr("{name} starts every time, even after other kernels are "
+                      "updated.").format(name=tname)
+        else:
+            text = tr("The newest installed kernel starts. After a kernel update "
+                      "the new one is used automatically.")
+        expl = ui.label(text, 9.5, ui.DIM)
+        expl.setWordWrap(True)
+        mode.addWidget(expl, 1, Qt.AlignVCenter)
+        lay.addLayout(mode)
         return card
 
     def _list(self, running: str, installed: dict[str, str],
-              default: str | None, pinned: bool) -> QWidget:
+              kvers: dict[str, str], target: str | None) -> QWidget:
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.NoFrame)
@@ -617,8 +877,8 @@ class KernelSwitcher(QWidget):
         col.setContentsMargins(0, 0, 0, 0)
         col.setSpacing(10)
         for meta in KERNELS:
-            col.addWidget(KernelCard(meta, running, installed, default,
-                                     pinned, self._action))
+            col.addWidget(KernelCard(meta, running, installed, kvers, target,
+                                     self._state["dkms"], self._action))
         col.addStretch(1)
         scroll.setWidget(inner)
         return scroll
@@ -642,7 +902,41 @@ class KernelSwitcher(QWidget):
 
     # -- actions --------------------------------------------------------------
     def _action(self, verb: str, pkg: str) -> None:
+        if verb in ("install", "remove") and not self._confirm(verb, pkg):
+            return
         self._runner.start(verb, pkg)
+
+    def _confirm(self, verb: str, pkg: str) -> bool:
+        """Say what an install or removal will do before the password prompt."""
+        meta = kernel_meta(pkg)
+        name = meta["name"] if meta else pkg
+        icon = kernel_icon(meta)
+        warning = ""
+        if verb == "install":
+            title = tr("Install {name}?").format(name=name)
+            body = tr("Maze first updates the whole system, then installs {pkg} and "
+                      "its headers. This can download several hundred megabytes and "
+                      "take a few minutes. The boot image is built and signed "
+                      "automatically.").format(pkg=pkg)
+            if nvidia_needed() and not driver_after_install(pkg, self._state["dkms"]):
+                warning = tr("This computer uses the NVIDIA driver, which Arch builds "
+                             "only for Linux and Linux LTS. {name} would start with a "
+                             "black screen until you install nvidia-open-dkms (or run "
+                             "maze-gpu-driver). The kernel that starts now does not "
+                             "change.").format(name=name)
+            ok, kind = tr("Install"), "primary"
+        else:
+            title = tr("Remove {name}?").format(name=name)
+            body = tr("{pkg} and its headers are uninstalled and its boot entry is "
+                      "deleted. You can install it again at any time.").format(pkg=pkg)
+            if pkg == self._state["target"]:
+                warning = tr("{name} starts by default now. After removal the newest "
+                             "installed kernel starts instead.").format(name=name)
+            ok, kind = tr("Remove"), "danger"
+        dlg = ConfirmDialog(self, icon, title, body, warning, ok, kind)
+        dlg.adjustSize()
+        dlg.move(self.geometry().center() - dlg.rect().center())
+        return dlg.exec() == QDialog.Accepted
 
     def _refresh(self) -> None:
         self._build()
@@ -699,7 +993,7 @@ def main() -> int:
     app = QApplication(sys.argv)
     app.setApplicationName("Maze Kernel Switcher")
     app.setDesktopFileName("maze-kernel")
-    app.setWindowIcon(QIcon(APP_ICON))
+    app.setWindowIcon(QIcon(APP_LOGO))
     win = KernelSwitcher()
     win.show_centered()
     return app.exec()

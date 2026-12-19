@@ -29,11 +29,20 @@ def main(argv):
     msg = " ".join(argv)
     try:
         s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        s.settimeout(65)
+        # The broker serialises changes, and one change can run several
+        # commands with their own 60 s limits (USB policy, PANIC's log wipe).
+        # A shorter wait here reported a slow but successful switch as
+        # "cannot reach maze-switchd".
+        s.settimeout(240)
         s.connect(SOCK)
         s.sendall((msg + "\n").encode())
-        reply = s.recv(512).decode("utf-8", "replace").strip()
-        s.close()
+        try:
+            reply = s.recv(512).decode("utf-8", "replace").strip()
+        except socket.timeout:
+            print("ERR timeout")
+            return 1
+        finally:
+            s.close()
     except Exception as exc:
         sys.stderr.write(f"maze-switchctl: cannot reach maze-switchd ({exc})\n")
         return 1

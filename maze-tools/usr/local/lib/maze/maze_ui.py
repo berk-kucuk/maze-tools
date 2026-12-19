@@ -904,18 +904,28 @@ def pill_button(text: str, kind: str = "ghost", icon: QPixmap | None = None) -> 
 
 
 def app_header(icon_path: str, eyebrow: str, title: str, on_language,
-               on_close, dpr: float) -> QHBoxLayout:
-    """Icon tile, small-caps eyebrow + title, EN|TR toggle, close."""
+               on_close, dpr: float, logo: bool = False) -> QHBoxLayout:
+    """Icon tile, small-caps eyebrow + title, EN|TR toggle, close.
+
+    logo=True: icon_path is a full app logo that carries its own tile (the
+    Maze family squircle), drawn as is; otherwise a line glyph inside a
+    glass tile."""
     bar = QHBoxLayout()
     bar.setSpacing(0)
-    tile = GlassCard(radius=13)
-    tile.setFixedSize(46, 46)
-    tl = QHBoxLayout(tile)
-    tl.setContentsMargins(0, 0, 0, 0)
-    ic = QLabel()
-    ic.setStyleSheet("background: transparent;")
-    ic.setPixmap(svg_pixmap(icon_path, 24, dpr))
-    tl.addWidget(ic, 0, Qt.AlignCenter)
+    if logo:
+        tile = QLabel()
+        tile.setStyleSheet("background: transparent;")
+        tile.setFixedSize(46, 46)
+        tile.setPixmap(svg_pixmap(icon_path, 46, dpr))
+    else:
+        tile = GlassCard(radius=13)
+        tile.setFixedSize(46, 46)
+        tl = QHBoxLayout(tile)
+        tl.setContentsMargins(0, 0, 0, 0)
+        ic = QLabel()
+        ic.setStyleSheet("background: transparent;")
+        ic.setPixmap(svg_pixmap(icon_path, 24, dpr))
+        tl.addWidget(ic, 0, Qt.AlignCenter)
     bar.addWidget(tile, 0, Qt.AlignVCenter)
     bar.addSpacing(14)
     titles = QVBoxLayout()

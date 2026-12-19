@@ -44,7 +44,22 @@ is_known() {
 }
 
 running_pkgbase() {
-    cat "/usr/lib/modules/$(uname -r)/pkgbase" 2>/dev/null || true
+    # After a kernel update and before the reboot, the running kernel's module
+    # directory is already gone; fall back to the Arch uname suffix so the
+    # "cannot remove the running kernel" check still holds.
+    local rel
+    rel="$(uname -r)"
+    if [ -r "/usr/lib/modules/$rel/pkgbase" ]; then
+        cat "/usr/lib/modules/$rel/pkgbase"
+        return 0
+    fi
+    case "$rel" in
+        *-lts*) echo linux-lts ;;
+        *-zen*) echo linux-zen ;;
+        *-hardened*) echo linux-hardened ;;
+        *-arch[0-9]*-[0-9]*) echo linux ;;
+        *) true ;;
+    esac
 }
 
 # The uname-style version directory for an installed pkgbase (empty if absent).
@@ -62,6 +77,31 @@ kver_for() {
         return 0
     done
     return 1
+}
+
+# How many installed kernels (pkgbases with a vmlinuz) there are besides <pkg>.
+other_kernels() {  # other_kernels <pkgbase>
+    local f d n=0
+    for f in /usr/lib/modules/*/pkgbase; do
+        [ -r "$f" ] || continue
+        d="${f%/pkgbase}"
+        [ -f "$d/vmlinuz" ] || continue
+        [ "$(cat "$f")" = "$1" ] && continue
+        n=$((n + 1))
+    done
+    printf '%s\n' "$n"
+}
+
+# The prebuilt NVIDIA module package for a kernel, when this machine uses the
+# matching prebuilt driver for 'linux' (Arch builds nvidia-open/nvidia only
+# for linux and linux-lts). Empty when nothing needs adding.
+nvidia_companion() {  # nvidia_companion <pkgbase>
+    [ "$1" = "linux-lts" ] || return 0
+    if pacman -Qq nvidia-open >/dev/null 2>&1; then
+        echo nvidia-open-lts
+    elif pacman -Qq nvidia >/dev/null 2>&1; then
+        echo nvidia-lts
+    fi
 }
 
 # Newest installed kernel version — maze-sb-sign's choice when nothing is pinned.
@@ -223,8 +263,29 @@ case "$cmd" in
         # system is the classic way to break it, so we upgrade first, atomically.
         # stdbuf -oL: pacman block-buffers stdout when it is a pipe (not a tty),
         # so force line buffering or the GUI log would only update in chunks.
-        stdbuf -oL -eL pacman -Syu --needed --noconfirm -- "$pkg" "${pkg}-headers"
+        # On an NVIDIA machine LTS needs its own prebuilt module package
+        # (nvidia-open-lts next to nvidia-open), or it would start with no
+        # display driver: install it in the same transaction.
+        extra="$(nvidia_companion "$pkg")"
+        if [ -n "$extra" ]; then
+            echo ">> NVIDIA: also installing ${extra} so ${pkg} has a display driver."
+            stdbuf -oL -eL pacman -Syu --needed --noconfirm -- "$pkg" "${pkg}-headers" "$extra"
+        else
+            stdbuf -oL -eL pacman -Syu --needed --noconfirm -- "$pkg" "${pkg}-headers"
+        fi
         echo
+        # Every installed kernel shows up in the boot menu. On an NVIDIA
+        # machine nouveau is blacklisted, so a kernel without a built nvidia
+        # module boots to a black screen — say so instead of "ready to boot"
+        # (Arch ships prebuilt nvidia-open only for linux and linux-lts).
+        newk="$(kver_for "$pkg" || true)"
+        if [ -n "$newk" ] && ! nvidia_ok "$newk"; then
+            echo ">> WARNING: '${pkg}' is installed, but the NVIDIA driver is not built for ${newk}."
+            echo ">>   nouveau is blacklisted, so this kernel would start with NO display driver."
+            echo ">>   Do not pick it in the boot menu until you install 'nvidia-open-dkms'"
+            echo ">>   (or run maze-gpu-driver). Your current default kernel is unchanged."
+            exit 3
+        fi
         echo ">> Done. '${pkg}' is installed and ready to boot."
         ;;
 
@@ -233,6 +294,11 @@ case "$cmd" in
             die "the base 'linux' kernel is kept as a safety fallback and cannot be removed here."
         [ "$pkg" = "$(running_pkgbase)" ] && \
             die "'$pkg' is the kernel you are running right now — reboot into another kernel first."
+        # maze-sb-sign keeps a recovery entry that boots a second kernel when
+        # the main one breaks after an update. With one kernel left there is
+        # nothing for it to boot, and the entry silently disappears.
+        [ "$(other_kernels "$pkg")" -ge 2 ] || \
+            die "keep at least two kernels: Maze's recovery entry starts the second one if an update breaks the main kernel. Install another kernel before removing '$pkg'."
         echo ">> Removing ${pkg} + ${pkg}-headers"
         echo
         # -Rns removes the kernel, its headers and now-orphaned deps. pacman

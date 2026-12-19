@@ -47,6 +47,10 @@ from PySide6.QtWidgets import (  # noqa: E402
 
 KILL = "/usr/local/bin/maze-killswitch"
 APP_ICON = "/usr/share/pixmaps/maze-hardware.svg"
+# The full-colour app logo (menu, taskbar, window): same family tile as the
+# other Maze apps, in the window, the taskbar and the app's own header.
+# APP_ICON above is the old line glyph, kept only as the pixmaps fallback.
+APP_LOGO = "/usr/share/icons/hicolor/scalable/apps/maze-hardware.svg"
 # White line-art device icons drawn for this app (same 24px set as the kernel
 # switcher's); a blocked device gets a red slash cut through it.
 ICON_DIR = "/usr/share/pixmaps/maze-hardware"
@@ -75,6 +79,10 @@ ERRORS = {
     "unauthorized": "Refused: switches only work for the user at this "
                     "machine (a member of the 'maze' group, local session).",
     "bad-args": "The broker rejected the request.",
+    "camera-partial": "USB cameras are blocked, but the built-in camera (Intel "
+                      "IPU) cannot be switched off by Maze.",
+    "busy": "maze-switchd is busy. Try again in a moment.",
+    "timeout": "maze-switchd is still working on it. Check again in a moment.",
 }
 
 RED = QColor(ui.BAD_RED)
@@ -87,6 +95,8 @@ def _explain(reply: str) -> str:
         return tr(ERRORS[code])
     if code.endswith("-not-applied"):
         return tr("The change did not take effect — the device is unchanged.")
+    if code.endswith("-unavailable"):
+        return tr("This device cannot be switched on this computer.")
     if not reply:
         return tr("maze-switchd is not running. Start it with: "
                   "sudo systemctl enable --now maze-switchd")
@@ -98,6 +108,7 @@ def _state_of(state: str) -> tuple[str, QColor]:
         "on": (tr("Allowed"), GREEN),
         "off": (tr("Blocked"), RED),
         "none": (tr("Not present"), QColor(ui.FAINT)),
+        "unavailable": (tr("Not available"), QColor(ui.FAINT)),
     }.get(state, (tr("Unknown"), QColor(ui.UNK_GRAY)))
 
 
@@ -330,7 +341,7 @@ class Hardware(QWidget):
         self._rows: dict[str, DeviceRow] = {}
 
         self.setWindowTitle("Maze Hardware")
-        self.setWindowIcon(QIcon(APP_ICON))
+        self.setWindowIcon(QIcon(APP_LOGO))
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowSystemMenuHint)
         self.setAttribute(Qt.WA_TranslucentBackground)
         # The device list scrolls, so on a short screen (1366x768) the window
@@ -375,7 +386,7 @@ class Hardware(QWidget):
         if code == 0 and line.startswith("OK"):
             for tok in line[2:].split():
                 k, _, v = tok.partition("=")
-                if v in ("on", "off", "none"):
+                if v in ("on", "off", "none", "unavailable"):
                     new[k] = v
             reachable = True
         else:
@@ -498,8 +509,9 @@ class Hardware(QWidget):
         self._msg.setStyleSheet(f"color: {color}; background: transparent;")
 
     def _header(self) -> QHBoxLayout:
-        return ui.app_header(APP_ICON, "MAZE HARDWARE", tr("Hardware privacy"),
-                             self._set_language, self.close, self.devicePixelRatioF())
+        return ui.app_header(APP_LOGO, "MAZE HARDWARE", tr("Hardware privacy"),
+                             self._set_language, self.close, self.devicePixelRatioF(),
+                             logo=True)
 
     def _hero(self) -> QWidget:
         """Everything at a glance, plus the one action people reach for most."""
@@ -527,7 +539,8 @@ class Hardware(QWidget):
         col.addSpacing(8)
         actions = QHBoxLayout()
         # "&&": a single & is a Qt mnemonic marker and would vanish.
-        shield = ui.svg_pixmap(APP_ICON, 16, self.devicePixelRatioF(), QColor(10, 10, 12))
+        shield = ui.svg_pixmap(f"{ICON_DIR}/camera.svg", 16, self.devicePixelRatioF(),
+                               QColor(10, 10, 12))
         self._quick = ui.pill_button(tr("Block camera & mic").replace("&", "&&"),
                                    kind="primary", icon=shield)
         self._quick.clicked.connect(self._block_cam_mic)
@@ -642,7 +655,7 @@ def main() -> int:
     app = QApplication(sys.argv)
     app.setApplicationName("Maze Hardware")
     app.setDesktopFileName("maze-hardware")
-    app.setWindowIcon(QIcon(APP_ICON))
+    app.setWindowIcon(QIcon(APP_LOGO))
     w = Hardware()
     w.show_centered()
     return app.exec()

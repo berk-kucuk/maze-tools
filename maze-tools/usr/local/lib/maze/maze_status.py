@@ -1108,7 +1108,7 @@ def killswitch_status() -> dict[str, str] | None:
     out: dict[str, str] = {}
     for tok in f[1:]:
         k, _, v = tok.partition("=")
-        if v in ("on", "off", "none"):
+        if v in ("on", "off", "none", "unavailable"):
             out[k] = v
     return out
 

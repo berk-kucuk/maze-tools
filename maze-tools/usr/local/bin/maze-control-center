@@ -2202,9 +2202,10 @@ class ControlCenter(QWidget):
             ks_icons = {"camera": "camera", "microphone": "microphone",
                         "bluetooth": "bluetooth", "wifi": "wifi-high", "usb": "usb"}
             for dev, st in ks.items():
-                if st == "none":
+                if st in ("none", "unavailable"):
                     col.addWidget(action_row(names.get(dev, dev), None,
-                                             tr("Not present"),
+                                             tr("Not present") if st == "none"
+                                             else tr("Not available"),
                                              icon=ks_icons.get(dev, "plug")))
                 else:
                     # "on" = the device is allowed; "off" = cut by the switch.

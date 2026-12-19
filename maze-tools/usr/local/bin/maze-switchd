@@ -13,7 +13,8 @@ daemon instead exposes a NARROW, FIXED api over a root:maze 0660 Unix socket:
     against fixed enums and only ever passed as a literal argv list (no shell).
   * Callers are authorised by SO_PEERCRED: the peer must be a real user with an
     ACTIVE session on a LOCAL seat per logind (mirrors polkit allow_active) —
-    not root, not remote/SSH, not a background/lingering user.
+    not root, not remote/SSH, not a background/lingering user. See _authorized
+    for the one case allow_active cannot see (a unit queued before logout).
 
 Verbs:  PANIC | RESTORE | KILL <device> <on|off> | STATUS | PING
 
@@ -35,6 +36,11 @@ SOCK = "/run/maze/switch.sock"
 DEVICES = ("camera", "microphone", "bluetooth", "wifi", "usb")
 CAM_BL = "/etc/modprobe.d/maze-killswitch-camera.conf"
 CAM_MODS = ("uvcvideo", "gspca_main")
+# Built-in MIPI cameras (Intel IPU, Atom ISP). The kill switch only handles USB
+# cameras: these drivers also run the laptop's image pipeline and cannot simply
+# be unloaded, so they are reported instead of being claimed as blocked.
+MIPI_CAM_MODS = ("intel_ipu6", "intel_ipu6_isys", "intel_ipu7", "intel_ipu7_isys",
+                 "ipu3_cio2", "atomisp")
 # Which network radios PANIC itself blocked, so RESTORE gives back exactly those
 # and never re-enables a radio the user had switched off with a kill switch.
 # Under /var (not /run): systemd-rfkill keeps the block across a reboot, so the
@@ -176,6 +182,8 @@ def _camera(action):
         # report success anyway and the UI said "Off" over a live webcam.
         if any(_mod_loaded(m) for m in CAM_MODS):
             return "ERR camera-in-use"
+        if _mipi_camera():
+            return "ERR camera-partial"
     else:
         try:
             os.remove(CAM_BL)
@@ -186,19 +194,80 @@ def _camera(action):
     return None
 
 
+_SOURCE_NAME = re.compile(r"^[A-Za-z0-9_.:@+-]{1,200}$")
+
+
+def _mic_record(uid):
+    return f"/run/maze/switchd-mic-{int(uid)}"
+
+
+def _capture_sources(uid):
+    """Names of the user's real capture sources.
+
+    `pactl list short sources` also lists every output's *.monitor source —
+    the loopback screen recorders and call apps use for desktop audio. Those
+    are not microphones: muting them used to silence screen-share audio along
+    with the mic."""
+    res = _run_user(uid, "pactl", "list", "short", "sources")
+    if not res or res.returncode != 0:
+        return []
+    names = []
+    for line in (res.stdout or "").splitlines():
+        parts = line.split("\t")
+        if len(parts) < 2:
+            continue
+        name = parts[1].strip()
+        if name.endswith(".monitor") or not _SOURCE_NAME.match(name):
+            continue
+        names.append(name)
+    return names
+
+
 def _mic(action, uid):
     # PipeWire owns the mixer on this desktop — mute at the SESSION layer or it
-    # never reaches apps. Mute the default source AND every source so nothing can
-    # still capture, then keep the ALSA mute as a fallback for a pure-ALSA box.
-    val = "1" if action == "off" else "0"
+    # never reaches apps. Mute the default source AND every capture source so
+    # nothing can still record, then keep the ALSA mute as a fallback for a
+    # pure-ALSA box.
+    #
+    # Allowing again unmutes only what blocking muted (recorded below), so an
+    # input the user had muted on purpose stays muted.
     if uid is not None:
-        _run_user(uid, "wpctl", "set-mute", "@DEFAULT_AUDIO_SOURCE@", val)
-        res = _run_user(uid, "pactl", "list", "short", "sources")
-        if res and res.returncode == 0:
-            for line in (res.stdout or "").splitlines():
-                parts = line.split()
-                if parts:
-                    _run_user(uid, "pactl", "set-source-mute", parts[0], val)
+        record = _mic_record(uid)
+        if action == "off":
+            muted = []
+            for name in _capture_sources(uid):
+                cur = _run_user(uid, "pactl", "get-source-mute", name)
+                if cur and "yes" in (cur.stdout or "").lower():
+                    continue          # already muted by the user: not ours
+                _run_user(uid, "pactl", "set-source-mute", name, "1")
+                muted.append(name)
+            _run_user(uid, "wpctl", "set-mute", "@DEFAULT_AUDIO_SOURCE@", "1")
+            try:
+                prev = []
+                if os.path.exists(record):
+                    with open(record) as fh:
+                        prev = fh.read().split()
+                os.makedirs("/run/maze", mode=0o755, exist_ok=True)
+                fd = os.open(record + ".new", os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+                             | os.O_NOFOLLOW, 0o600)
+                with os.fdopen(fd, "w") as fh:
+                    fh.write("\n".join(dict.fromkeys(prev + muted)) + "\n")
+                os.replace(record + ".new", record)
+            except OSError:
+                pass
+        else:
+            try:
+                with open(record) as fh:
+                    ours = [n for n in fh.read().split() if _SOURCE_NAME.match(n)]
+            except OSError:
+                ours = None       # no record (older version): every capture source
+            for name in (_capture_sources(uid) if ours is None else ours):
+                _run_user(uid, "pactl", "set-source-mute", name, "0")
+            _run_user(uid, "wpctl", "set-mute", "@DEFAULT_AUDIO_SOURCE@", "0")
+            try:
+                os.remove(record)
+            except OSError:
+                pass
     _mic_alsa(action)
 
 
@@ -314,9 +383,15 @@ def do_kill(device, action, uid):
     # up), and a privacy switch that says "off" over a working device is worse
     # than one that admits it failed.
     now = _device_state(device, uid)
+    if now == "unavailable":
+        return f"ERR {device}-unavailable"
     if now not in (action, "none"):
         return f"ERR {device}-not-applied"
     return f"OK {device} {action}"
+
+
+def _mipi_camera():
+    return any(_mod_loaded(m) for m in MIPI_CAM_MODS)
 
 
 def _has_video_device():
@@ -349,6 +424,10 @@ def _device_state(dev, uid):
             return "on"
         if os.path.exists(CAM_BL) or _has_video_device():
             return "off"
+        # A built-in MIPI camera with no USB camera next to it: present, but
+        # not something this switch can cut. "none" used to hide it entirely.
+        if _mipi_camera():
+            return "unavailable"
         return "none"
     if dev == "microphone":
         # From PipeWire (the layer the kill acts on); ALSA only when there is
@@ -367,7 +446,7 @@ def _device_state(dev, uid):
         return _rfkill_state(dev)
     if dev == "usb":
         if not os.path.exists(USBGUARD):
-            return "none"
+            return "unavailable"   # the ports exist; USBGuard to lock them does not
         res = _run("systemctl", "is-active", "usbguard")
         return "off" if (res and (res.stdout or "").strip() == "active") else "on"
     return "none"
@@ -429,6 +508,27 @@ def _session_is_local_active(sid, uid):
             and props.get("Class", "").startswith("user"))
 
 
+def _has_remote_session(uid):
+    """True if the user is logged in remotely (SSH and the like) right now."""
+    res = _run("loginctl", "show-user", str(uid), "-p", "Sessions", "--value")
+    if not res or res.returncode != 0:
+        return True   # cannot tell: treat as unsafe
+    for sid in (res.stdout or "").split():
+        if not sid.isalnum():
+            continue
+        r = _run("loginctl", "show-session", sid, "-p", "Remote", "-p", "State")
+        if not r or r.returncode != 0:
+            continue
+        props = dict(line.split("=", 1) for line in (r.stdout or "").splitlines() if "=" in line)
+        # Remote=yes is what sshd (and any PAM service with a remote host)
+        # opens. Seatless alone is not enough: cron jobs and systemd >= 256's
+        # per-user "manager" session are seatless and local. A session that
+        # is already closing does not count.
+        if props.get("Remote") == "yes" and props.get("State") != "closing":
+            return True
+    return False
+
+
 def _has_local_active_session(uid):
     """True if the user has a session that is on a local seat, not remote, and
     in the foreground — logind's view of polkit's `allow_active`.
@@ -476,7 +576,17 @@ def _authorized(uid, pid):
       foreground and owned by the same uid;
     * the caller runs in no session (started by the user's systemd manager,
       as desktop apps usually are) -> fall back to the user's local active
-      session, which is what polkit's allow_active does for such processes.
+      session, which is what polkit's allow_active does for such processes,
+      AND require that the user has no remote session open.
+
+    That last condition is what keeps SSH out. An SSH login can start a
+    process in no session at all with `systemd-run --user …`, and the cgroup
+    cannot tell it apart from a desktop app; allow_active alone would let it
+    PANIC (wipe the logs) or switch the camera back on while the owner sits at
+    the console. With any remote session of this user open, only callers that
+    are themselves inside the local seat session are trusted. What is still
+    not covered: a unit queued over SSH to run after logout (a user timer) —
+    the same limit polkit's allow_active has.
     """
     if not (1000 <= uid < 65534):
         return False
@@ -492,7 +602,7 @@ def _authorized(uid, pid):
     sid = _session_of_pid(pid)
     if sid is not None:
         return _session_is_local_active(sid, uid)
-    return _has_local_active_session(uid)
+    return _has_local_active_session(uid) and not _has_remote_session(uid)
 
 
 # Serialises the actual privileged actions (PANIC/KILL/USB policy writes), not
@@ -501,6 +611,13 @@ def _authorized(uid, pid):
 # single-threaded loop got for free by construction, so accept()-per-thread
 # below must not quietly drop it.
 _ACTION_LOCK = threading.Lock()
+_MUTATING = ("PANIC", "RESTORE", "KILL")
+# At most this many connections are served at once. Every connection costs a
+# thread and one or more loginctl runs before the caller is even judged, so an
+# unbounded accept loop let any process that can open the socket exhaust the
+# daemon (threads, pids) and stall a real PANIC. Excess callers get ERR busy.
+_MAX_CLIENTS = 16
+_SLOTS = threading.BoundedSemaphore(_MAX_CLIENTS)
 
 
 def dispatch(line, uid):
@@ -546,7 +663,15 @@ def _handle(conn):
         # own comment — so concurrency here buys availability (the accept
         # loop is never stuck on a silent peer) without weakening the
         # single-writer guarantee the file-writing verbs relied on before.
-        with _ACTION_LOCK:
+        verb = line.split()[0].upper() if line.split() else ""
+        if verb in _MUTATING:
+            with _ACTION_LOCK:
+                reply = dispatch(line, uid)
+        else:
+            # STATUS asks PipeWire through runuser (20 s timeout per call).
+            # Under the lock, a few status polls from Maze Hardware and the
+            # Control Center queued a PANIC for half a minute when PipeWire
+            # hung. Reading state needs no serialising.
             reply = dispatch(line, uid)
         conn.sendall((reply + "\n").encode())
     except Exception as exc:  # never let one client kill the daemon
@@ -557,6 +682,7 @@ def _handle(conn):
         sys.stderr.write(f"maze-switchd: {exc}\n")
     finally:
         conn.close()
+        _SLOTS.release()
 
 
 def main():
@@ -604,7 +730,19 @@ def main():
         # One thread per connection: accept() must stay free to pick up the
         # NEXT client immediately, including a PANIC request queued behind a
         # peer that never sends anything. See _handle's own comment.
-        threading.Thread(target=_handle, args=(conn,), daemon=True).start()
+        if not _SLOTS.acquire(blocking=False):
+            try:
+                conn.settimeout(1)
+                conn.sendall(b"ERR busy\n")
+            except OSError:
+                pass
+            conn.close()
+            continue
+        try:
+            threading.Thread(target=_handle, args=(conn,), daemon=True).start()
+        except RuntimeError:          # cannot start a thread: refuse, keep going
+            _SLOTS.release()
+            conn.close()
 
 
 if __name__ == "__main__":
