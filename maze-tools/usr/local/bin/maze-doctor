@@ -570,7 +570,16 @@ section "Package system"
 #     look-and-feel "defaults" files.
 #   * Arch's own: libutempter's install script gives utempter group utmp
 #     (setgid), and VLC's hook regenerates plugins.dat after every update.
-_EXPECTED_SYS='grml-zsh-config: /etc/skel/\.zshrc \(|: /usr/share/plasma/wallpapers/org\.kde\.image/contents/config/main\.xml \(|: /usr/share/plasma/look-and-feel/org\.kde\.[^/ ]+/contents/defaults \(|libutempter: /usr/lib/utempter/utempter \((GID|Permissions) mismatch\)|libvlc: /usr/lib/vlc/plugins/plugins\.dat \(|maze-cloak: /etc/maze-cloak(/config\.json)? \((GID|Permissions) mismatch\)|^backup file:|: /boot \(Permissions mismatch\)|cups: /etc/cups/[^ ]+ \(Permissions mismatch\)|filesystem: /etc/resolv\.conf \(File type mismatch\)|filesystem: /etc/g?shadow \(Permissions mismatch\)|filesystem: /usr/lib/os-release \('
+#   * Files on the ESP (amd-ucode.img, memtest86+ …): vfat cannot hold their
+#     modes (fmask/dmask=0077) or exact mtimes. Content changes still show.
+_EXPECTED_SYS='grml-zsh-config: /etc/skel/\.zshrc \(|: /usr/share/plasma/wallpapers/org\.kde\.image/contents/config/main\.xml \(|: /usr/share/plasma/look-and-feel/org\.kde\.[^/ ]+/contents/defaults \(|libutempter: /usr/lib/utempter/utempter \((GID|Permissions) mismatch\)|libvlc: /usr/lib/vlc/plugins/plugins\.dat \(|: /boot/[^ ]+ \((Permissions|Modification time) mismatch\)|maze-cloak: /etc/maze-cloak(/config\.json)? \((GID|Permissions) mismatch\)|^backup file:|: /boot \(Permissions mismatch\)|cups: /etc/cups/[^ ]+ \(Permissions mismatch\)|filesystem: /etc/resolv\.conf \(File type mismatch\)|filesystem: /etc/g?shadow \(Permissions mismatch\)|filesystem: /usr/lib/os-release \('
+
+# maze-mullvad-theme / maze-mullvad-browser-theme re-theme Mullvad's own files
+# (app.asar and the app icons) on purpose; only when they are installed.
+pacman -Q maze-mullvad-theme >/dev/null 2>&1 \
+    && _EXPECTED_SYS="${_EXPECTED_SYS}|mullvad-vpn: /usr/(lib/mullvad-vpn/app\\.asar|share/icons/hicolor/[^ ]+/mullvad-vpn\\.png) \\("
+pacman -Q maze-mullvad-browser-theme >/dev/null 2>&1 \
+    && _EXPECTED_SYS="${_EXPECTED_SYS}|mullvad-browser: /(opt/mullvad-browser/browser/chrome/icons/default/default[0-9]+|usr/share/icons/hicolor/[^ ]+/mullvad-browser)\\.png \\("
 
 # stderr only (2>&1 >/dev/null): pacman writes its per-package "N total files"
 # summary to stdout and the findings to stderr, unbuffered, and with both in
