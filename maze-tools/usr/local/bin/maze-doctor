@@ -563,7 +563,14 @@ section "Package system"
 #   * /etc/maze-cloak and its config.json are made group "maze" and group-
 #     writable by maze-cloak.install, so the GUI can save settings without
 #     root. Owner (UID) or content changes are still reported.
-_EXPECTED_SYS='maze-cloak: /etc/maze-cloak(/config\.json)? \((GID|Permissions) mismatch\)|^backup file:|: /boot \(Permissions mismatch\)|cups: /etc/cups/[^ ]+ \(Permissions mismatch\)|filesystem: /etc/resolv\.conf \(File type mismatch\)|filesystem: /etc/g?shadow \(Permissions mismatch\)|filesystem: /usr/lib/os-release \('
+#   * /etc/skel/.zshrc belongs to grml-zsh-config; maze-plasma-config's
+#     zz-maze-skel-zshrc.hook keeps the Maze .zshrc there.
+#   * set-default-wallpaper.sh (ISO hook, re-run by the installer) makes
+#     Maze-Dust the default image in org.kde.image's main.xml and in the KDE
+#     look-and-feel "defaults" files.
+#   * Arch's own: libutempter's install script gives utempter group utmp
+#     (setgid), and VLC's hook regenerates plugins.dat after every update.
+_EXPECTED_SYS='grml-zsh-config: /etc/skel/\.zshrc \(|: /usr/share/plasma/wallpapers/org\.kde\.image/contents/config/main\.xml \(|: /usr/share/plasma/look-and-feel/org\.kde\.[^/ ]+/contents/defaults \(|libutempter: /usr/lib/utempter/utempter \((GID|Permissions) mismatch\)|libvlc: /usr/lib/vlc/plugins/plugins\.dat \(|maze-cloak: /etc/maze-cloak(/config\.json)? \((GID|Permissions) mismatch\)|^backup file:|: /boot \(Permissions mismatch\)|cups: /etc/cups/[^ ]+ \(Permissions mismatch\)|filesystem: /etc/resolv\.conf \(File type mismatch\)|filesystem: /etc/g?shadow \(Permissions mismatch\)|filesystem: /usr/lib/os-release \('
 
 # stderr only (2>&1 >/dev/null): pacman writes its per-package "N total files"
 # summary to stdout and the findings to stderr, unbuffered, and with both in
