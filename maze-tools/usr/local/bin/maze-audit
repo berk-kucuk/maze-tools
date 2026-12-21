@@ -1152,7 +1152,9 @@ _aa="$(journalctl -b -k -q 2>/dev/null | grep -c 'apparmor="DENIED"')"; [[ "${_a
 # Trace but the kernel carries on; on its own (typically from an out-of-tree
 # driver such as nvidia-drm) it is a warning, not a failure.
 _kj="$(journalctl -b -k -q 2>/dev/null)"
-_oops="$(grep -ciE 'BUG:|Oops|general protection|kernel panic' <<<"${_kj}")"
+# Case-sensitive: the kernel prints "BUG:"; firmware lines such as
+# "ACPI BIOS Error (bug): ..." are not kernel faults.
+_oops="$(grep -cE 'BUG:|Oops|general protection fault|Kernel panic' <<<"${_kj}")"
 _ktr="$(grep -ciE 'Call Trace' <<<"${_kj}")"
 _kwarn="$(grep -cE 'WARNING: ' <<<"${_kj}")"
 if [[ "${_oops}" -eq 0 && "${_ktr}" -eq 0 ]]; then pass "no kernel BUG/Oops/Call Trace"

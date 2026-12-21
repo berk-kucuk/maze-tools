@@ -177,8 +177,14 @@ fi
 
 running="$(uname -r)"
 newest="$(printf '%s\n' $kernels | sort -V | tail -1)"
+# A kernel chosen on the installer's Options page (or with maze-kernel-switch)
+# is the boot default on purpose, even when a newer one is installed.
+pinned="$(tr -d '[:space:]' 2>/dev/null < /etc/maze/kernel-default || true)"
+running_base="$(tr -d '[:space:]' 2>/dev/null < "/usr/lib/modules/$running/pkgbase" || true)"
 if [ "$running" = "$newest" ]; then
     ok "Running the newest installed kernel ($running)"
+elif [ -n "$pinned" ] && [ "$pinned" = "$running_base" ]; then
+    ok "Running the chosen default kernel ($running, $pinned)"
 else
     warn "Running $running, newest installed is $newest" "A reboot is pending."
 fi
