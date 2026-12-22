@@ -789,12 +789,15 @@ elif [ ! -e /etc/snapper/configs/root ]; then
 else
     ok "snapper configured for /"
     if [ "$IS_ROOT" = 1 ]; then
-        cnt="$(snapper -c root list 2>/dev/null | tail -n +3 | grep -c . || echo 0)"
-        if [ "$cnt" -ge 2 ]; then
-            ok "$cnt snapshots present"
-            detail "$(snapper -c root list 2>/dev/null | tail -2 | head -1 | cut -c1-90)"
+        # Skips the two header lines and snapshot 0 ("current", the running
+        # system). grep -c prints 0 itself when nothing is left.
+        cnt="$(snapper -c root list 2>/dev/null | tail -n +4 | grep -c . || true)"
+        if [ "$cnt" -ge 1 ]; then
+            ok "Snapshots present: $cnt"
+            detail "$(snapper -c root list 2>/dev/null | tail -1 | cut -c1-90)"
         else
-            warn "Only $cnt snapshots" "snap-pac creates them per pacman transaction; run an update to confirm."
+            skip "No snapshots yet (normal on a new install)"
+            detail "snap-pac takes them on every pacman transaction; the next update makes the first ones"
         fi
     else
         skip "snapshot list needs root"
@@ -1231,11 +1234,14 @@ else
 fi
 
 if have amixer; then
-    _mic_muted=""
+    _mic_muted="" _mic_fix=""
     for _c in $(awk '/^ *[0-9]+ / {print $1}' /proc/asound/cards 2>/dev/null); do
         for _ctl in Capture "Internal Mic" Mic; do
-            amixer -c "$_c" get "$_ctl" 2>/dev/null | grep -q '\[off\]' \
-                && _mic_muted="${_mic_muted:+$_mic_muted }card$_c/$_ctl"
+            # Only the Capture switch counts: "Mic" and "Internal Mic" often
+            # have just a Playback switch (hearing yourself), normally off.
+            amixer -c "$_c" get "$_ctl" 2>/dev/null | grep -q 'Capture.*\[off\]' \
+                && _mic_muted="${_mic_muted:+$_mic_muted }card$_c/$_ctl" \
+                && _mic_fix="${_mic_fix:-amixer -c $_c set '$_ctl' cap}"
         done
     done
     if [ -n "$_mic_muted" ]; then
@@ -1248,7 +1254,7 @@ if have amixer; then
         # physically unplugged after a screen repair. Report the fact, name the
         # candidates, and let the user look.
         warn "Microphone capture is muted: $_mic_muted" \
-             "Could be the Fn mute key, an ALSA default, or Maze Hardware - Maze leaves no record either way. Unmute with: amixer -c 0 set Capture cap unmute"
+             "Could be the Fn mute key, an ALSA default, or Maze Hardware - Maze leaves no record either way. Unmute with: $_mic_fix"
     else
         ok "Microphone capture is not muted"
     fi
