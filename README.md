@@ -15,7 +15,7 @@ systemd units already reference (`/usr/local/{bin,lib}`), so the package is a
 | Path | Contents |
 | ---- | -------- |
 | `usr/local/bin/` | CLI/GUI tools — `mazelinux`, `maze-doctor`, `maze-welcome`, `maze-control-center`, `maze-kernel`, `maze-kernel-helper`, `maze-hardware`, `maze-switchd`, `maze-switchctl`, `maze-sentinel`, `maze-sentinel-setup`, `maze-killswitch`, `maze-panic`, `maze-panic-restore`, `maze-gpu-driver`, `maze-flatpak-setup`, `maze-enable-blackarch`, `maze-apply-wallpaper`, `maze-primary-screen`, `maze-install-vmware`, `maze-power-saver`, `maze-audit`, `maze-exercise`, `maze-selftest`, `maze-sandbox-check` |
-| `usr/local/lib/maze/` | Shared Python libraries — `maze_status.py`, `maze_ui.py`, `maze_i18n.py` |
+| `usr/local/lib/maze/` | Shared Python libraries — `maze_status.py`, `maze_ui.py`, `maze_i18n.py` — and the parts of `maze-audit --full`: `maze_full_audit.py` (the tests), `maze_report_redact.py` (masking) |
 | `usr/lib/systemd/system/` | Service units — `maze-switchd`, `maze-sentinel`, `maze-sentinel-setup`, `maze-flatpak-setup`. MAC randomisation is not handled here — it's owned exclusively by the separate `maze-guard` package (not `maze-switchd`, which is only the panic/kill-switch broker). |
 | `usr/share/applications/` | Desktop launchers — control center, welcome, kernel switcher, panic, hardware, VMware setup |
 | `usr/share/pixmaps/` | Icons the tools/launchers use |
@@ -48,6 +48,39 @@ errors in the journal, and SMART on every disk.
 
 Live in `usr/local/bin/maze-doctor` — this package is its only home, so there is
 nothing to keep in sync.
+
+## `maze-audit --full` — the report to send when something is wrong
+
+```bash
+sudo maze-audit --full            # everything (recommended)
+maze-audit --full                 # without root: root-only checks are skipped
+maze-audit --full --help          # options
+```
+
+The most detailed test there is. It runs `maze-audit --deep`, `maze-doctor`,
+`maze-boot-check` and `maze-selftest`, then goes through every installed Maze
+package: each shipped file, service, preset and menu entry; each kernel, audit,
+ssh, systemd, NetworkManager, login-screen and desktop setting one by one; and
+each app's own functions, tried with invented data in a temporary folder. What to
+test is read from the installed packages, so new files and settings are covered
+without editing the script. A package that is not installed is SKIP.
+
+**One file comes out**, `/var/tmp/maze-full-report-<time>.txt` (readable only by
+you), with the summary at the top. User and computer names, IP and MAC addresses,
+network names, serial numbers, identifiers, file names and keys are replaced by
+placeholders such as `<mac-1>`, and the finished file is searched once more. Read it
+once before you send it: no filter knows everything.
+
+It changes nothing. The only checks that do change something for a moment
+(`maze-sandbox-check` and Maze Guard's self-check) need `--with-changes` and ask
+first. `--offline` leaves the internet alone; `--only services,apps` runs just some
+parts. Each part has a time limit and an error in one never stops the others.
+Exit code: 0 no FAIL, 1 at least one FAIL, 2 could not run.
+
+Without `--full`, `maze-audit` is what it always was: the installed system compared
+with what the installer should have produced (root only, report not masked).
+
+The masking has tests: `python3 tests/test_report_redact.py`.
 
 ## `maze-selftest` — checking that the audit fixes work
 
@@ -87,7 +120,7 @@ sudo pacman -S maze-tools
 1. Import and trust the Maze signing key:
 
    ```bash
-   curl -O https://mazerepo.berkkucukk.com.tr/packages/mazelinux.gpg
+   curl -O https://repo.mazelinux.com.tr/packages/mazelinux.gpg
    gpg --show-keys --with-fingerprint mazelinux.gpg
    sudo pacman-key --add mazelinux.gpg
    sudo pacman-key --lsign-key 7C4D515A6B930CB04794CEF6147C8159B3E2EE5F
@@ -100,7 +133,7 @@ sudo pacman -S maze-tools
    ```ini
    [mazelinux]
    SigLevel = Required DatabaseOptional
-   Server = https://mazerepo.berkkucukk.com.tr/packages
+   Server = https://repo.mazelinux.com.tr/packages
    ```
 
 3. Sync and install:
@@ -129,6 +162,7 @@ maze-tools/
 ├── PKGBUILD          # the build script (pacman package)
 ├── build.sh          # convenience wrapper: build [+ install / + add to repo]
 ├── README.md
+├── tests/            # tests of the masking (not packaged)
 └── maze-tools/       # payload — a verbatim mirror of the target filesystem
     └── usr/...
 ```

@@ -38,7 +38,7 @@ except Exception:  # noqa: BLE001
     ms = None  # type: ignore[assignment]
 
 CODENAME = "Labyrinth"
-WEBSITE = "https://mazelinux.berkkucukk.com.tr"
+WEBSITE = "https://mazelinux.com.tr"
 
 
 # --- colour ----------------------------------------------------------------
@@ -136,7 +136,7 @@ def _welcome_lines() -> list[tuple[bool | None, str]]:
         priv_state, priv_word = False, "off"
     else:
         priv_state, priv_word = None, "unknown"
-    privacy = f'Tor{_dot()}Proton VPN{_dot()}MAC randomization {_paint(priv_word, C.DIM)}'
+    privacy = f'Tor{_dot()}VPN kill-switch{_dot()}MAC randomization {_paint(priv_word, C.DIM)}'
 
     # Row 5 — local AI.
     ai_on = _active("ollama.service")

@@ -84,7 +84,7 @@ from PySide6.QtWidgets import (  # noqa: E402
     QWidget,
 )
 
-WEBSITE_URL = "https://mazelinux.berkkucukk.com.tr"
+WEBSITE_URL = "https://mazelinux.com.tr"
 AUTOSTART_FILE = Path.home() / ".config/autostart/maze-welcome.desktop"
 WIN_W, WIN_H = 980, 660
 

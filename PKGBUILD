@@ -15,8 +15,8 @@
 
 pkgname=maze-tools
 pkgver=2.3.0
-pkgrel=23
-pkgdesc="Maze Linux in-house utility suite (mazelinux, welcome, control center, kernel switcher, guard, sentinel, panic, MAC/GPU helpers, system doctor, maze-audit, maze-exercise, maze-selftest)"
+pkgrel=26
+pkgdesc="Maze Linux in-house utility suite (mazelinux, welcome, control center, kernel switcher, guard, sentinel, panic, MAC/GPU helpers, system doctor, maze-audit with the full test --full, maze-exercise, maze-selftest)"
 arch=('any')
 url="https://mazelinux.com.tr"
 license=('GPL3' 'MIT')  # MIT: bundled Phosphor icons (usr/local/lib/maze/icons/phosphor/LICENSE)
@@ -72,6 +72,11 @@ package() {
   # (git ignores it, but cp -a does not): a stale .pyc under /usr/local/bin
   # would sit next to the real script, owned by this package, forever.
   find "${pkgdir}" \( -name '__pycache__' -o -name '*.pyc' \) -prune -exec rm -rf {} +
+
+  # Same for the caches linters leave next to the scripts they checked; until
+  # 2.3.0-23 three .ruff_cache folders were installed under /usr/local.
+  find "${pkgdir}" -type d \( -name '.ruff_cache' -o -name '.mypy_cache' -o -name '.pytest_cache' \) \
+    -prune -exec rm -rf {} +
 
   # Normalise permissions: every shipped tool must be executable.
   local f

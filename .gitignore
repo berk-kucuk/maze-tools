@@ -9,3 +9,4 @@ __pycache__/
 # --- Build artifacts, caches and local files ---
 dist-pkg/
 .env
+.ruff_cache/

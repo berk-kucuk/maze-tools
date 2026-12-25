@@ -504,10 +504,12 @@ if [[ -n "${PKGROOT}" ]] || pacman -Qq maze-guard >/dev/null 2>&1; then
     py_check "${VENV_PY:-${SYS_PY}}" PYTHONPATH="${P}/opt/maze-guard" QT_QPA_PLATFORM=offscreen <<'PY'
 import maze.gui.app          # the GUI's real import order decides the binding
 import qasync
-if qasync.QtModuleName == "PyQt6":
+# qasync dropped QtModuleName; the modules it bound to say the same thing.
+binding = getattr(qasync, "QtModuleName", None) or qasync.QtCore.__name__.partition(".")[0]
+if binding == "PyQt6":
     print("OK Maze Guard's event loop runs on PyQt6 (the window and tray icon can appear)")
 else:
-    print(f"FAIL Maze Guard's event loop is bound to {qasync.QtModuleName}, not PyQt6 — the app hangs invisibly and never opens")
+    print(f"FAIL Maze Guard's event loop is bound to {binding}, not PyQt6 — the app hangs invisibly and never opens")
     print("INFO fixed in maze-guard 2.19.0-4; after updating, end the stuck copy: pkill -f /opt/maze-guard/main.py")
 PY
 fi
@@ -655,9 +657,19 @@ fi
 # =============================================================== 13. haze =====
 section "13. Haze — nickname collisions"
 if need haze 2.12.0-2; then
-    # claim_nick() renames until unique; _used_nicks starts with the host's nick.
-    file_has "${P}/opt/haze/haze/network/server.py" "while nick in self._used_nicks or nick in self._clients:" \
-        "a duplicate nickname is renamed until it is unique (no identity takeover)"
+    # Ask claim_nick() itself, on a server object that never opens a socket: the
+    # line this used to look for was rewritten in haze 2.12.3 without changing
+    # what it does.
+    py_check "${VENV_PY:-${SYS_PY}}" PYTHONPATH="${P}/opt/haze" <<'PY'
+from haze.network.server import ChatServer
+s = ChatServer.__new__(ChatServer)
+s._used_nicks, s._clients = {"host"}, {}
+got = [s.claim_nick(n) for n in ("host", "ada", "ada", "ada")]
+if len(set(got)) == 4 and "host" not in got:
+    print("OK a duplicate nickname is renamed until it is unique (no identity takeover)")
+else:
+    print(f"FAIL claim_nick() hands out a nickname twice: {got}")
+PY
     file_has "${P}/opt/haze/haze/network/server.py" "self._used_nicks: set[str] = {host_nick}" \
         "nobody can take the host's nickname"
 fi

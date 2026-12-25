@@ -25,7 +25,14 @@
 #
 # Usage:
 #   sudo maze-audit [--src DIR] [--deep] [--lynis] [--no-color] [--skip-doctor] [--out FILE]
+#   sudo maze-audit --full [--offline] [--with-changes] [--out FILE]
 #
+#   --full          the most detailed test: all of the above, maze-doctor and
+#                   maze-selftest, then every file, service, setting and app of
+#                   every installed Maze package. Writes ONE report with private
+#                   data masked, made to be sent to the developers. Works
+#                   without root too (root-only checks are then skipped). Has
+#                   options of its own: maze-audit --full --help
 #   --src DIR       Maze-Linux-Source checkout. Enables the source-drift and
 #                   version comparisons (section 7/8). Auto-detected when run
 #                   from the source tree (MazeLinux/tools/…); otherwise off.
@@ -57,6 +64,22 @@ maze_sig_ok() { # cert image
     fi
 }
 
+# ------------------------------------------------------------------ --full ---
+# A program of its own (/usr/local/lib/maze/maze_full_audit.py), which runs this
+# script with --deep as one of its parts. Everything else below is untouched by it.
+for _a in "$@"; do
+    [[ "${_a}" == --full ]] || continue
+    _engine="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/maze/maze_full_audit.py"
+    if [[ ! -r "${_engine}" ]]; then
+        echo "maze-audit: ${_engine} is missing; reinstall maze-tools." >&2
+        exit 2
+    fi
+    _args=()
+    for _a in "$@"; do [[ "${_a}" == --full ]] || _args+=("${_a}"); done
+    # -I: nothing from the caller's folder or environment is imported as root.
+    exec /usr/bin/python3 -I -B "${_engine}" "${_args[@]}"
+done
+
 # ---------------------------------------------------------------- options ---
 SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 # Source tree: only when this really is a checkout (…/Maze-Linux-Source/maze-tools/maze-tools/usr/local/bin
@@ -78,7 +101,7 @@ while [[ $# -gt 0 ]]; do
         --deep) DEEP=1; shift ;;
         --lynis) LYNIS=1; shift ;;
         --out) OUT="$2"; shift 2 ;;
-        -h|--help) sed -n '2,44p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help) sed -n '2,/^$/{/^#/p}' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "unknown option: $1" >&2; exit 2 ;;
     esac
 done
@@ -710,10 +733,19 @@ for d in ${_deps}; do pkg_installed "${d%%[<>=]*}" || fail "maze-meta dependency
 for p in linux-chan-ai sentinai; do
     pkg_installed "$p" && info "$p is installed — optional (can send data to Google Gemini); installs made with maze-installer < 2.0.0-22 got it by default. Remove if unwanted: sudo pacman -Rns $p"
 done
-# curated AUR set from deploy-to-target.sh
-for p in paru onlyoffice-bin; do
-    pkg_installed "$p" && pass "AUR app $(pacman -Q "$p")" || warn "curated AUR app $p not installed (install-time AUR build failed? run maze-aur-setup)"
-done
+# paru comes with every install.
+pkg_installed paru && pass "AUR app $(pacman -Q paru)" || warn "paru is not installed (install-time AUR build failed? run maze-aur-setup)"
+# ONLYOFFICE is a choice on the installer's Options page, and may be removed
+# later: its absence matters only if the installer tried it, failed, and it was
+# never installed since.
+if pkg_installed onlyoffice-bin; then
+    pass "AUR app $(pacman -Q onlyoffice-bin)"
+elif grep -qE -- '-> (ERROR: onlyoffice-bin failed|onlyoffice-bin has no pinned commit)' /var/log/maze-aur-install.log 2>/dev/null \
+     && ! grep -qF '[ALPM] installed onlyoffice-bin ' /var/log/pacman.log 2>/dev/null; then
+    warn "onlyoffice-bin was selected in the installer but could not be installed (run maze-aur-setup to retry)"
+else
+    info "onlyoffice-bin is not installed (optional)"
+fi
 pkg_installed paru-bin && warn "paru-bin installed alongside/instead of source-built paru (breaks after libalpm soname bumps)"
 [[ -f /var/log/maze-aur-install.log ]] && { info "install-time AUR log: /var/log/maze-aur-install.log"; grep -iE 'fail|error' /var/log/maze-aur-install.log | grep -vE 'no failures|fatal library error, lookup self|thiserror|No debugging symbols' | head -5 | sed 's/^/         | /'; }
 grep -q 'fatal library error, lookup self' /var/log/pacman.log 2>/dev/null && info "pacman.log: 'fatal library error, lookup self' printed by snap-pac hooks during the install-time chroot transactions (snapper cannot resolve users inside arch-chroot; harmless, no snapper config existed yet)"
@@ -1054,7 +1086,7 @@ _wc="$(ls -d /usr/share/wallpapers/Maze* 2>/dev/null | wc -l)"; info "Maze wallp
 _dw="$(grep -oE '<default>Maze(-[A-Za-z0-9]+)?</default>' /usr/share/plasma/wallpapers/org.kde.image/contents/config/main.xml 2>/dev/null | head -1 | sed -E 's#</?default>##g')"
 [[ -n "${_dw}" ]] && pass "org.kde.image default wallpaper = ${_dw}" || warn "org.kde.image default wallpaper not patched to Maze"
 grep -qsE '^Image=Maze-Dust$' /usr/share/plasma/look-and-feel/org.kde.breeze.desktop/contents/defaults && pass "breeze L&F defaults Image=Maze-Dust" || info "breeze look-and-feel defaults not patched"
-for b in maze-doctor maze-control-center maze-hardware maze-killswitch maze-switchd maze-switchctl maze-panic maze-panic-restore maze-kernel maze-kernel-helper maze-sentinel maze-welcome maze-gpu-driver maze-flatpak-setup maze-enable-blackarch maze-install-vmware maze-power-saver maze-primary-screen maze-apply-wallpaper mazelinux; do
+for b in maze-doctor maze-control-center maze-hardware maze-killswitch maze-switchd maze-switchctl maze-panic maze-panic-restore maze-kernel maze-kernel-helper maze-sentinel maze-welcome maze-gpu-driver maze-flatpak-setup maze-enable-blackarch maze-install-vmware maze-power-saver maze-primary-screen maze-apply-wallpaper maze-selftest maze-exercise maze-sandbox-check mazelinux; do
     [[ -x "/usr/local/bin/$b" ]] || fail "/usr/local/bin/$b missing or not executable"
 done
 [[ -x /usr/local/bin/maze-doctor ]] && pass "maze-tools binaries present"
@@ -1062,7 +1094,7 @@ for b in maze-sb-sign maze-boot-check maze-boot-entries maze-boot-guard maze-boo
     [[ -x "/usr/bin/$b" ]] || fail "/usr/bin/$b missing"
 done
 [[ -x /usr/bin/maze-sb-sign ]] && pass "maze-secureboot / maze-snapshots binaries present"
-for lib in maze_ui maze_status maze_i18n; do [[ -f "/usr/local/lib/maze/${lib}.py" ]] || fail "/usr/local/lib/maze/${lib}.py missing (maze-welcome/control-center import it)"; done
+for lib in maze_ui maze_status maze_i18n maze_full_audit maze_report_redact; do [[ -f "/usr/local/lib/maze/${lib}.py" ]] || fail "/usr/local/lib/maze/${lib}.py missing (maze-welcome, control-center and maze-audit --full need them)"; done
 python3 - <<'PY' 2>/dev/null && pass "python: /usr/local/lib/maze modules parse" || warn "python: a /usr/local/lib/maze module has a syntax error"
 import ast, glob
 for f in glob.glob('/usr/local/lib/maze/*.py'): ast.parse(open(f).read(), f)
