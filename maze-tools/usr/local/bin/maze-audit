@@ -1200,7 +1200,11 @@ fi
 _oom="$(journalctl -b -q 2>/dev/null | grep -ciE 'out of memory|oom-kill|Killed process')"; [[ "${_oom}" -eq 0 ]] && pass "no OOM kills" || warn "${_oom} OOM-related lines this boot"
 _usb="$(journalctl -b -k -q 2>/dev/null | grep -ciE 'usb [0-9-]+: USB disconnect')"; info "USB disconnects this boot: ${_usb}"
 _seg="$(journalctl -b -q 2>/dev/null | grep -ci 'segfault')"; [[ "${_seg}" -eq 0 ]] && pass "no segfaults" || { warn "${_seg} segfault lines:"; show "journalctl -b -q | grep -i segfault | tail -5" 5; }
-_cd="$(coredumpctl list --no-legend 2>/dev/null | wc -l)"; [[ "${_cd}" -eq 0 ]] && pass "no coredumps recorded" || { warn "${_cd} coredumps recorded:"; show "coredumpctl list --no-legend | tail -8" 8; }
+# coredumpctl has no -b and lists every boot still in the journal: match this
+# boot's ID, or old crashes come back as a warning after every restart.
+_bid="$(tr -d '-' < /proc/sys/kernel/random/boot_id 2>/dev/null)"
+_cd="$(coredumpctl list --no-legend "_BOOT_ID=${_bid}" 2>/dev/null | wc -l)"; [[ "${_cd}" -eq 0 ]] && pass "no coredumps this boot" || { warn "${_cd} coredumps this boot:"; show "coredumpctl list --no-legend _BOOT_ID=${_bid} | tail -8" 8; }
+_cda="$(coredumpctl list --no-legend 2>/dev/null | wc -l)"; [[ "${_cda}" -gt "${_cd}" ]] && info "coredumps from earlier boots still in the journal: $((_cda - _cd))"
 _pb="$(journalctl --list-boots -q 2>/dev/null | wc -l)"; info "boots in journal: ${_pb}"
 # Boot-hook and secureboot activity
 show "journalctl -q --no-pager -u maze-sb-resign.service -u maze-boot-check.service -u maze-snapshots-setup.service -u maze-pacman-keyring.service -u maze-sentinel-setup.service -o cat | tail -15" 15
